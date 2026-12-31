@@ -1,7 +1,7 @@
 # `rustfft` — Pure Blood Arbitrary-Length Fast Fourier Transform Library
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rustfft@v0.1.0 --name rustfft` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rustfft@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 High-performance, zero-allocation **arbitrary-length Complex & Real Fast Fourier Transform** library in pure **Blood `v0.0.26`**, modeled on [`ejmahler/RustFFT`](https://github.com/ejmahler/RustFFT) (`rustfft 6.4.1`, MIT/Apache-2.0).
@@ -132,6 +132,27 @@ pub fn real_spectrum(samples: [f64]) -> Vec<rustfft.Complex64> fails { rustfft.F
 - **Portable SIMD instead of hand-written x86 AVX/SSE inline intrinsics:** Uses Blood's portable `std.simd.f64x4` and `std.simd.f32x4` (compiled by LLVM to AVX2 on x86-64-v3, NEON on AArch64, and SIMD128 on WebAssembly) rather than target-specific `unsafe` assembly/intrinsics.
 - **Standalone small prime butterflies (`11, 13, 17, 19, 23, 29, 31`):** Handled via Rader's and Bluestein's algorithms with precomputed permutation/chirp tables rather than dedicated straight-line prime butterfly codegen.
 - **Thread-local / shared `Arc<dyn Fft>` handles:** `FftPlan` is an owned value struct (borrowing cleanly by read reference in `process_with_scratch`); `FftPlanner.plan_fft` clones cached plans on cache hits.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rustfft` 6.4.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`1172484103858415926`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Benchmark Workload — `329-rustfft` (`rustfft` vs `rustfft 6.4.1`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 4.383 ms/call | 1.971 ms/call | Rust 2.22× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2940 KiB | 3900 KiB | -25% |
+| **Native ELF binary** (stripped release) | 270.8 KiB | 1144.3 KiB | -76% |
+| **Release build time** (cold) | 2.4s | 13.6s | 5.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 8.224 ms/call | 4.532 ms/call | Rust 1.81× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 130.1 KiB / **47.3 KiB** | 418.8 KiB / 134.1 KiB | -65% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 81.2 KiB / **35.1 KiB** | 343.9 KiB / 117.5 KiB | -70% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0` (1.04s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **2.22×** natively (`4.383 ms` vs `1.971 ms`) and Rust leads **1.81×** in WASM32 (-70% `Oz` gz), with `0 unsafe`, `caps: []`, -76% native ELF, and -25% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
