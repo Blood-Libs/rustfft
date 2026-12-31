@@ -1,0 +1,675 @@
+/// Core complex number types, FFT direction, error types, twiddle generators,
+/// and integer number-theory helpers for `rustfft`.
+namespace rustfft
+
+// ---------------------------------------------------------------------------
+// 1. Direction, Algorithm Tag & Error Types
+// ---------------------------------------------------------------------------
+
+/// Transform direction matching `rustfft 6.4.1` unnormalized DFT conventions:
+/// - `Forward`: `X[k] = sum_{n=0}^{N-1} x[n] * exp(-2*pi*i*k*n/N)`
+/// - `Inverse`: `X[k] = sum_{n=0}^{N-1} x[n] * exp(+2*pi*i*k*n/N)`
+/// so `IFFT(FFT(x)) == N * x`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum FftDirection {
+    Forward,
+    Inverse,
+}
+
+/// Returns the opposite FFT direction (`Forward <-> Inverse`).
+@inline(always)
+pub fn FftDirection.opposite(dir: FftDirection) -> FftDirection {
+    match dir {
+        .Forward => .Inverse,
+        .Inverse => .Forward,
+    }
+}
+
+/// Alias matching `rustfft::FftDirection::opposite_direction`.
+@inline(always)
+pub fn FftDirection.opposite_direction(dir: FftDirection) -> FftDirection {
+    dir.opposite()
+}
+
+/// Internal algorithm tag stored on `FftPlan` / `FftPlan32`.
+@derive(Copy, std.Eq, std.Show)
+pub enum PlanAlgorithm {
+    Empty,
+    Butterfly1,
+    Butterfly2,
+    Butterfly3,
+    Butterfly4,
+    Butterfly5,
+    Butterfly6,
+    Butterfly7,
+    Butterfly8,
+    Butterfly9,
+    Butterfly12,
+    Butterfly16,
+    Butterfly24,
+    Butterfly32,
+    Dft,
+    Radix4,
+    RadixN,
+    GoodThomas,
+    MixedRadix,
+    Rader,
+    Bluestein,
+}
+
+/// Errors returned by checked slice/plan validation helpers.
+@derive(Copy, std.Eq, std.Show)
+pub enum FftError {
+    /// Buffer length is not a multiple of the planned FFT length (or is 0 when non-empty expected).
+    InvalidBufferLength,
+    /// Input and output buffer lengths do not match.
+    MismatchedBufferLengths,
+    /// Scratch buffer is smaller than required by `get_*_scratch_len()`.
+    ScratchTooSmall,
+    /// Length is invalid for the explicitly requested algorithm (e.g. non-power-of-two for Radix4,
+    /// non-prime for Rader, or mismatched real/complex spectrum length).
+    InvalidLength,
+}
+
+// ---------------------------------------------------------------------------
+// 2. Complex64 & Complex32
+// ---------------------------------------------------------------------------
+
+/// Double-precision complex number (`f64` real and imaginary parts).
+@derive(Copy, std.Eq, std.Show)
+pub struct Complex64 {
+    pub re: f64,
+    pub im: f64,
+}
+
+/// Constructs `Complex64 { re, im }`.
+@inline(always)
+pub fn Complex64.new(re: f64, im: f64) -> Complex64 {
+    Complex64 { re, im }
+}
+
+/// Additive identity `0.0 + 0.0i`.
+@inline(always)
+pub fn Complex64.zero() -> Complex64 {
+    Complex64 { re: 0.0f64, im: 0.0f64 }
+}
+
+/// Multiplicative identity `1.0 + 0.0i`.
+@inline(always)
+pub fn Complex64.one() -> Complex64 {
+    Complex64 { re: 1.0f64, im: 0.0f64 }
+}
+
+/// Imaginary unit `0.0 + 1.0i`.
+@inline(always)
+pub fn Complex64.i() -> Complex64 {
+    Complex64 { re: 0.0f64, im: 1.0f64 }
+}
+
+/// Constructs `r * (cos(theta) + i * sin(theta))`.
+@inline
+pub fn Complex64.from_polar(r: f64, theta: f64) -> Complex64 {
+    let (s, c): (f64, f64) = std.f64.sin_cos(theta)
+    Complex64 { re: r * c, im: r * s }
+}
+
+/// Component-wise addition `a + rhs`.
+@inline(always)
+pub fn Complex64.add(a: Complex64, rhs: Complex64) -> Complex64 {
+    Complex64 { re: a.re + rhs.re, im: a.im + rhs.im }
+}
+
+/// Component-wise subtraction `a - rhs`.
+@inline(always)
+pub fn Complex64.sub(a: Complex64, rhs: Complex64) -> Complex64 {
+    Complex64 { re: a.re - rhs.re, im: a.im - rhs.im }
+}
+
+/// Complex multiplication `(a + bi)(c + di) = (ac - bd) + (ad + bc)i`.
+@inline(always)
+pub fn Complex64.mul(a: Complex64, rhs: Complex64) -> Complex64 {
+    Complex64 {
+        re: a.re * rhs.re - a.im * rhs.im,
+        im: a.re * rhs.im + a.im * rhs.re,
+    }
+}
+
+/// Negation `-a`.
+@inline(always)
+pub fn Complex64.neg(a: Complex64) -> Complex64 {
+    Complex64 { re: -a.re, im: -a.im }
+}
+
+/// Complex conjugate `re - i * im`.
+@inline(always)
+pub fn Complex64.conj(a: Complex64) -> Complex64 {
+    Complex64 { re: a.re, im: -a.im }
+}
+
+/// Real scalar multiplication `s * a`.
+@inline(always)
+pub fn Complex64.scale(a: Complex64, s: f64) -> Complex64 {
+    Complex64 { re: a.re * s, im: a.im * s }
+}
+
+/// Squared Euclidean magnitude `re*re + im*im`.
+@inline(always)
+pub fn Complex64.norm_sqr(a: Complex64) -> f64 {
+    a.re * a.re + a.im * a.im
+}
+
+/// Euclidean magnitude `sqrt(re*re + im*im)`.
+@inline(always)
+pub fn Complex64.norm(a: Complex64) -> f64 {
+    a.norm_sqr().sqrt()
+}
+
+/// Converts `Complex64` to single-precision `Complex32`.
+@inline(always)
+pub fn Complex64.to_complex32(a: Complex64) -> Complex32 {
+    Complex32 { re: a.re.to_f32(), im: a.im.to_f32() }
+}
+
+/// Single-precision complex number (`f32` real and imaginary parts).
+@derive(Copy, std.Eq, std.Show)
+pub struct Complex32 {
+    pub re: f32,
+    pub im: f32,
+}
+
+/// Constructs `Complex32 { re, im }`.
+@inline(always)
+pub fn Complex32.new(re: f32, im: f32) -> Complex32 {
+    Complex32 { re, im }
+}
+
+/// Additive identity `0.0 + 0.0i`.
+@inline(always)
+pub fn Complex32.zero() -> Complex32 {
+    Complex32 { re: 0.0f32, im: 0.0f32 }
+}
+
+/// Multiplicative identity `1.0 + 0.0i`.
+@inline(always)
+pub fn Complex32.one() -> Complex32 {
+    Complex32 { re: 1.0f32, im: 0.0f32 }
+}
+
+/// Imaginary unit `0.0 + 1.0i`.
+@inline(always)
+pub fn Complex32.i() -> Complex32 {
+    Complex32 { re: 0.0f32, im: 1.0f32 }
+}
+
+/// Constructs `r * (cos(theta) + i * sin(theta))`.
+@inline
+pub fn Complex32.from_polar(r: f32, theta: f32) -> Complex32 {
+    let (s, c): (f32, f32) = std.f32.sin_cos(theta)
+    Complex32 { re: r * c, im: r * s }
+}
+
+/// Component-wise addition `a + rhs`.
+@inline(always)
+pub fn Complex32.add(a: Complex32, rhs: Complex32) -> Complex32 {
+    Complex32 { re: a.re + rhs.re, im: a.im + rhs.im }
+}
+
+/// Component-wise subtraction `a - rhs`.
+@inline(always)
+pub fn Complex32.sub(a: Complex32, rhs: Complex32) -> Complex32 {
+    Complex32 { re: a.re - rhs.re, im: a.im - rhs.im }
+}
+
+/// Complex multiplication `(a + bi)(c + di) = (ac - bd) + (ad + bc)i`.
+@inline(always)
+pub fn Complex32.mul(a: Complex32, rhs: Complex32) -> Complex32 {
+    Complex32 {
+        re: a.re * rhs.re - a.im * rhs.im,
+        im: a.re * rhs.im + a.im * rhs.re,
+    }
+}
+
+/// Negation `-a`.
+@inline(always)
+pub fn Complex32.neg(a: Complex32) -> Complex32 {
+    Complex32 { re: -a.re, im: -a.im }
+}
+
+/// Complex conjugate `re - i * im`.
+@inline(always)
+pub fn Complex32.conj(a: Complex32) -> Complex32 {
+    Complex32 { re: a.re, im: -a.im }
+}
+
+/// Real scalar multiplication `s * a`.
+@inline(always)
+pub fn Complex32.scale(a: Complex32, s: f32) -> Complex32 {
+    Complex32 { re: a.re * s, im: a.im * s }
+}
+
+/// Squared Euclidean magnitude `re*re + im*im`.
+@inline(always)
+pub fn Complex32.norm_sqr(a: Complex32) -> f32 {
+    a.re * a.re + a.im * a.im
+}
+
+/// Euclidean magnitude `sqrt(re*re + im*im)`.
+@inline(always)
+pub fn Complex32.norm(a: Complex32) -> f32 {
+    a.norm_sqr().sqrt()
+}
+
+/// Widens `Complex32` losslessly to `Complex64`.
+@inline(always)
+pub fn Complex32.to_complex64(a: Complex32) -> Complex64 {
+    Complex64 { re: a.re.to_f64(), im: a.im.to_f64() }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Twiddle Factor & Quarter-Turn Helpers
+// ---------------------------------------------------------------------------
+
+/// Computes the exact twiddle factor `exp(sign * 2*pi*i * index / fft_len)`,
+/// where `sign = -1` for `Forward` and `+1` for `Inverse`.
+/// Uses `index % fft_len` so angles remain in `[0, 2*pi)` with maximum precision.
+@inline
+pub fn compute_twiddle64(index: u64, fft_len: u64, direction: FftDirection) -> Complex64 {
+    if fft_len == 0u64 {
+        return Complex64.one()
+    }
+    let idx: u64 = index % fft_len
+    if idx == 0u64 {
+        return Complex64.one()
+    }
+    let angle: f64 = (-std.f64.TAU * idx.to_f64()) / fft_len.to_f64()
+    let (s, c): (f64, f64) = std.f64.sin_cos(angle)
+    match direction {
+        .Forward => Complex64 { re: c, im: s },
+        .Inverse => Complex64 { re: c, im: -s },
+    }
+}
+
+/// Computes single-precision twiddle factor via `f64` trigonometry rounded once to `f32`.
+@inline
+pub fn compute_twiddle32(index: u64, fft_len: u64, direction: FftDirection) -> Complex32 {
+    let t: Complex64 = compute_twiddle64(index, fft_len, direction)
+    Complex32 { re: t.re.to_f32(), im: t.im.to_f32() }
+}
+
+/// Computes `v * exp(sign * i * pi / 2)`:
+/// - `Forward`: `v * (-i) = (v.im, -v.re)`
+/// - `Inverse`: `v * (+i) = (-v.im, v.re)`
+@inline(always)
+pub fn rotate_90_64(v: Complex64, direction: FftDirection) -> Complex64 {
+    match direction {
+        .Forward => Complex64 { re: v.im, im: -v.re },
+        .Inverse => Complex64 { re: -v.im, im: v.re },
+    }
+}
+
+/// Single-precision quarter-turn rotation matching `rotate_90_64`.
+@inline(always)
+pub fn rotate_90_32(v: Complex32, direction: FftDirection) -> Complex32 {
+    match direction {
+        .Forward => Complex32 { re: v.im, im: -v.re },
+        .Inverse => Complex32 { re: -v.im, im: v.re },
+    }
+}
+
+/// Computes `((i * i) % (2 * len))` safely without 64-bit overflow via modular doubling/wide mul.
+@inline
+priv fn sq_mod_u64(i: u64, m: u64) -> u64 {
+    let a: u64 = i % m
+    let w: std.u64.Wide = std.u64.mul_wide(a, a)
+    let pair: (u64, u64) = std.u64.div_rem_wide(w, m) ?? (0u64, 0u64)
+    pair.1
+}
+
+/// Computes the Bluestein chirp twiddle `exp(sign * i * pi * (i^2 mod 2N) / N)`.
+@inline
+priv fn compute_bluestein_twiddle64(i: u64, len: u64, direction: FftDirection) -> Complex64 {
+    let twice_len: u64 = len * 2u64
+    let i_mod: u64 = sq_mod_u64(i, twice_len)
+    compute_twiddle64(i_mod, twice_len, direction)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Number-Theory & Factorization Utilities (Planning Only)
+// ---------------------------------------------------------------------------
+
+/// Greatest common divisor of `a` and `b`.
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while y != 0u64 {
+        let r: u64 = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// Extended Euclidean algorithm returning `(g, x, y)` such that `a*x + b*y == g`.
+pub fn extended_gcd_i64(a: i64, b: i64) -> (i64, i64, i64) {
+    let old_r: i64 = a
+    let r: i64 = b
+    let old_s: i64 = 1i64
+    let s: i64 = 0i64
+    let old_t: i64 = 0i64
+    let t: i64 = 1i64
+    while r != 0i64 {
+        let q: i64 = old_r / r
+        let nr: i64 = old_r - q * r
+        old_r = r
+        r = nr
+        let ns: i64 = old_s - q * s
+        old_s = s
+        s = ns
+        let nt: i64 = old_t - q * t
+        old_t = t
+        t = nt
+    }
+    (old_r, old_s, old_t)
+}
+
+/// Modular inverse `a^-1 mod m` for coprime `a, m > 0`. Returns `0` if not invertible.
+pub fn mod_inverse_u64(a: u64, m: u64) -> u64 {
+    if m <= 1u64 {
+        return 0u64
+    }
+    let (g, x, _): (i64, i64, i64) = extended_gcd_i64(a.to_i64(), m.to_i64())
+    if g != 1i64 {
+        return 0u64
+    }
+    let mi: i64 = m.to_i64()
+    let mut_x: i64 = x % mi
+    if mut_x < 0i64 {
+        (mut_x + mi).to_u64()
+    } else {
+        mut_x.to_u64()
+    }
+}
+
+/// Modular multiplication `(a * b) % m` using 128-bit intermediate product (overflow-safe).
+@inline
+pub fn mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+    let w: std.u64.Wide = std.u64.mul_wide(a % m, b % m)
+    let pair: (u64, u64) = std.u64.div_rem_wide(w, m) ?? (0u64, 0u64)
+    pair.1
+}
+
+/// Modular exponentiation `base^exp mod m`.
+pub fn mod_pow_u64(base: u64, exp: u64, m: u64) -> u64 {
+    if m <= 1u64 {
+        return 0u64
+    }
+    let res: u64 = 1u64
+    let b: u64 = base % m
+    let e: u64 = exp
+    while e > 0u64 {
+        if (e & 1u64) == 1u64 {
+            res = mul_mod_u64(res, b, m)
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            b = mul_mod_u64(b, b, m)
+        }
+    }
+    res
+}
+
+/// Deterministic primality test for `u64` (trial division for small primes +
+/// deterministic 7-base Miller-Rabin covering all `u32` and 12-base covering all `u64`).
+pub fn is_prime_u64(n: u64) -> bool {
+    if n < 2u64 {
+        return false
+    }
+    if n == 2u64 || n == 3u64 || n == 5u64 || n == 7u64 {
+        return true
+    }
+    if (n & 1u64) == 0u64 || n % 3u64 == 0u64 || n % 5u64 == 0u64 || n % 7u64 == 0u64 {
+        return false
+    }
+    if n < 121u64 {
+        return true
+    }
+    let d: u64 = n - 1u64
+    let s: u64 = std.u64.trailing_zeros(d)
+    d = d >> s
+    let bases: [u64; 12] = [2u64, 3u64, 5u64, 7u64, 11u64, 13u64, 17u64, 19u64, 23u64, 29u64, 31u64, 37u64]
+    let bi: u64 = 0u64
+    while bi < 12u64 {
+        let a: u64 = bases[bi]
+        if a >= n {
+            return true
+        }
+        let x: u64 = mod_pow_u64(a, d, n)
+        if x != 1u64 && x != n - 1u64 {
+            let composite: bool = true
+            let r: u64 = 1u64
+            while r < s {
+                x = mul_mod_u64(x, x, n)
+                if x == n - 1u64 {
+                    composite = false
+                    break
+                }
+                r += 1u64
+            }
+            if composite {
+                return false
+            }
+        }
+        bi += 1u64
+    }
+    true
+}
+
+/// Returns all distinct prime factors of `n` in ascending order.
+pub fn distinct_prime_factors(n0: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = n0
+    if n <= 1u64 {
+        return out
+    }
+    if (n & 1u64) == 0u64 {
+        out.push(2u64)
+        while (n & 1u64) == 0u64 {
+            n = n >> 1u64
+        }
+    }
+    let d: u64 = 3u64
+    while d <= n / d {
+        if n % d == 0u64 {
+            out.push(d)
+            while n % d == 0u64 {
+                n = n / d
+            }
+        }
+        d += 2u64
+    }
+    if n > 1u64 {
+        out.push(n)
+    }
+    out
+}
+
+/// Computes the smallest primitive root modulo a prime `p >= 3`.
+/// Returns `Option.None` if `p < 3` or no primitive root is found.
+pub fn primitive_root(p: u64) -> Option<u64> {
+    if p < 3u64 {
+        return .None
+    }
+    let phi: u64 = p - 1u64
+    let factors: Vec<u64> = distinct_prime_factors(phi)
+    let exps: Vec<u64> = Vec.with_capacity<u64>(factors.len())
+    let fi: u64 = 0u64
+    while fi < factors.len() {
+        exps.push(phi / factors[fi])
+        fi += 1u64
+    }
+    let g: u64 = 2u64
+    while g < p {
+        let ok: bool = true
+        let ei: u64 = 0u64
+        while ei < exps.len() {
+            if mod_pow_u64(g, exps[ei], p) == 1u64 {
+                ok = false
+                break
+            }
+            ei += 1u64
+        }
+        if ok {
+            return .Some(g)
+        }
+        g += 1u64
+    }
+    .None
+}
+
+/// Returns `true` iff `n` is a non-zero power of two.
+@inline(always)
+pub fn is_power_of_two(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// Smallest power of two `>= n` (returns `1` for `n == 0`).
+@inline
+pub fn next_power_of_two(n: u64) -> u64 {
+    if n <= 1u64 {
+        return 1u64
+    }
+    if is_power_of_two(n) {
+        return n
+    }
+    let lz: u64 = std.u64.leading_zeros(n - 1u64)
+    if lz == 0u64 {
+        return 0u64
+    }
+    1u64 << (64u64 - lz)
+}
+
+/// Returns `true` iff all prime factors of `n >= 1` are in `{2, 3, 5, 7}`.
+pub fn is_7_smooth(n0: u64) -> bool {
+    if n0 == 0u64 {
+        return false
+    }
+    let n: u64 = n0
+    while (n & 1u64) == 0u64 {
+        n = n >> 1u64
+    }
+    while n % 3u64 == 0u64 {
+        n = n / 3u64
+    }
+    while n % 5u64 == 0u64 {
+        n = n / 5u64
+    }
+    while n % 7u64 == 0u64 {
+        n = n / 7u64
+    }
+    n == 1u64
+}
+
+/// Splits composite `n` into two balanced factors `(w, h)` with `w * h == n`, `w >= 2`, `h >= 2`.
+/// Prefers coprime `(w, h)` when `n` has distinct prime powers, otherwise balances closest to `sqrt(n)`.
+pub fn factor_balanced_pair(n: u64) -> (u64, u64) {
+    // Collect prime-power components p^e
+    let rem: u64 = n
+    let pp: Vec<u64> = []
+    if (rem & 1u64) == 0u64 {
+        let p2: u64 = 1u64
+        while (rem & 1u64) == 0u64 {
+            p2 = p2 << 1u64
+            rem = rem >> 1u64
+        }
+        pp.push(p2)
+    }
+    let d: u64 = 3u64
+    while d <= rem / d {
+        if rem % d == 0u64 {
+            let pk: u64 = 1u64
+            while rem % d == 0u64 {
+                pk = pk * d
+                rem = rem / d
+            }
+            pp.push(pk)
+        }
+        d += 2u64
+    }
+    if rem > 1u64 {
+        pp.push(rem)
+    }
+
+    // If multiple distinct prime powers, greedy-partition prime powers into two coprime sides
+    if pp.len() >= 2u64 {
+        let left: u64 = 1u64
+        let right: u64 = 1u64
+        let i: u64 = pp.len()
+        while i > 0u64 {
+            i -= 1u64
+            if left <= right {
+                left = left * pp[i]
+            } else {
+                right = right * pp[i]
+            }
+        }
+        if left > 1u64 && right > 1u64 {
+            if left <= right {
+                return (left, right)
+            } else {
+                return (right, left)
+            }
+        }
+    }
+
+    // Single prime power p^k: split exponent in half
+    let root: u64 = n.to_f64().sqrt().to_u64()
+    let k: u64 = root
+    while k >= 2u64 {
+        if n % k == 0u64 {
+            return (k, n / k)
+        }
+        k -= 1u64
+    }
+    (1u64, n)
+}
+
+/// Computes `reverse_remainders(value, factors)` matching `rustfft`'s `RadixN` transpose order.
+/// `factors` holds the radix sequence from outer to inner (reversed from stage execution order).
+pub fn reverse_remainders(value0: u64, factors: [u8]) -> u64 {
+    let res: u64 = 0u64
+    let v: u64 = value0
+    let i: u64 = 0u64
+    while i < factors.len() {
+        let f: u64 = factors[i].to_u64()
+        res = res * f + (v % f)
+        v = v / f
+        i += 1u64
+    }
+    res
+}
+
+/// Chooses the fastest `inner_len >= 2 * len - 1` for Bluestein's algorithm (`2^k` or `3 * 2^(k-2)`).
+pub fn bluestein_inner_len(len: u64) -> u64 {
+    if len <= 1u64 {
+        return 1u64
+    }
+    let min_len: u64 = 2u64 * len - 1u64
+    let pow2: u64 = next_power_of_two(min_len)
+    if pow2 >= 8u64 {
+        let three_q: u64 = (pow2 >> 2u64) * 3u64
+        if three_q >= min_len {
+            return three_q
+        }
+    }
+    pow2
+}
+
+/// Cache key packing `(len, direction)` into a single `u64` for `Map<u64, FftPlan>`.
+@inline(always)
+priv fn plan_cache_key(len: u64, direction: FftDirection) -> u64 {
+    let d: u64 = match direction {
+        .Forward => 0u64,
+        .Inverse => 1u64,
+    }
+    (len << 1u64) | d
+}

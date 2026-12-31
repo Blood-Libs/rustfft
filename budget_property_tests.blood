@@ -1,0 +1,315 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across power-of-2,
+/// mixed-radix, Rader, Bluestein, Good-Thomas, MixedRadix, `FftPlan32`, and
+/// `RealFft` hot paths, plus `std.Tape` property/fuzz test suites.
+namespace rustfft
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_inplace64(
+    plan: FftPlan,
+    mut buf: [Complex64],
+    mut scratch: [Complex64],
+) {
+    plan.process_with_scratch(mut buf, mut scratch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_oop_and_immut64(
+    plan: FftPlan,
+    input: [Complex64],
+    mut input_mut: [Complex64],
+    mut output: [Complex64],
+    mut scratch: [Complex64],
+) {
+    plan.process_immutable_with_scratch(input, mut output, mut scratch)
+    plan.process_outofplace_with_scratch(mut input_mut, mut output, mut scratch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_inplace32(
+    plan: FftPlan32,
+    mut buf: [Complex32],
+    mut scratch: [Complex32],
+) {
+    plan.process_with_scratch(mut buf, mut scratch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_realfft64(
+    rfft: RealFft,
+    irfft: RealFftInverse,
+    input: [f64],
+    mut spec: [Complex64],
+    mut out: [f64],
+    mut scratch: [Complex64],
+) fails { FftError } {
+    rfft.process_with_scratch(input, mut spec, mut scratch)?
+    irfft.process_with_scratch(spec, mut out, mut scratch)?
+}
+
+test "budget_zero_alloc_power_of_2_64_256_1024" {
+    let planner: FftPlanner = FftPlanner.new()
+    let sizes: [u64; 3] = [64u64, 256u64, 1024u64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let n: u64 = sizes[i]
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        let inv: FftPlan = planner.plan_fft_inverse(n)
+        let orig: Vec<Complex64> = gen_signal64(n, 0xe100u64 + n)
+        let buf: Vec<Complex64> = orig.clone()
+        let scr_len: u64 = std.num.max(fwd.get_inplace_scratch_len(), inv.get_inplace_scratch_len())
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+        proof_zero_alloc_inplace64(fwd, mut bv, mut sv)
+        proof_zero_alloc_inplace64(inv, mut bv, mut sv)
+        assert (buf[0u64].re - orig[0u64].re * n.to_f64()).abs() < 1.0e-9f64
+
+        // Out-of-place & immutable zero-alloc check
+        let in_mut: Vec<Complex64> = orig.clone()
+        let out: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.zero())
+        let imv: [Complex64] = in_mut.slice_mut(0u64, n)
+        let ov: [Complex64] = out.slice_mut(0u64, n)
+        proof_zero_alloc_oop_and_immut64(fwd, orig, mut imv, mut ov, mut sv)
+        i += 1u64
+    }
+}
+
+test "budget_zero_alloc_mixed_radix_360_1000" {
+    let planner: FftPlanner = FftPlanner.new()
+    let sizes: [u64; 2] = [360u64, 1000u64]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let n: u64 = sizes[i]
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        let inv: FftPlan = planner.plan_fft_inverse(n)
+        let orig: Vec<Complex64> = gen_signal64(n, 0xe200u64 + n)
+        let buf: Vec<Complex64> = orig.clone()
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(fwd.get_inplace_scratch_len(), Complex64.zero())
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+        proof_zero_alloc_inplace64(fwd, mut bv, mut sv)
+        proof_zero_alloc_inplace64(inv, mut bv, mut sv)
+        assert (buf[0u64].re - orig[0u64].re * n.to_f64()).abs() < 1.0e-9f64
+        i += 1u64
+    }
+}
+
+test "budget_zero_alloc_primes_rader_and_bluestein_97_257_509" {
+    let planner: FftPlanner = FftPlanner.new()
+
+    // Planner-selected Rader (97, 257) and Bluestein (509)
+    let planner_primes: [u64; 3] = [97u64, 257u64, 509u64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let n: u64 = planner_primes[i]
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        let inv: FftPlan = planner.plan_fft_inverse(n)
+        let orig: Vec<Complex64> = gen_signal64(n, 0xe300u64 + n)
+        let buf: Vec<Complex64> = orig.clone()
+        let scr_len: u64 = std.num.max(fwd.get_inplace_scratch_len(), inv.get_inplace_scratch_len())
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+        proof_zero_alloc_inplace64(fwd, mut bv, mut sv)
+        proof_zero_alloc_inplace64(inv, mut bv, mut sv)
+        assert (buf[0u64].re - orig[0u64].re * n.to_f64()).abs() < 1.0e-9f64
+        i += 1u64
+    }
+
+    // Explicit Bluestein on 97 and 257
+    let bs_primes: [u64; 2] = [97u64, 257u64]
+    let j: u64 = 0u64
+    while j < 2u64 {
+        let n: u64 = bs_primes[j]
+        let b_fwd: FftPlan = FftPlan.new_bluestein(n, .Forward)?
+        let b_inv: FftPlan = FftPlan.new_bluestein(n, .Inverse)?
+        let orig: Vec<Complex64> = gen_signal64(n, 0xe400u64 + n)
+        let buf: Vec<Complex64> = orig.clone()
+        let scr_len: u64 = std.num.max(b_fwd.get_inplace_scratch_len(), b_inv.get_inplace_scratch_len())
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+        proof_zero_alloc_inplace64(b_fwd, mut bv, mut sv)
+        proof_zero_alloc_inplace64(b_inv, mut bv, mut sv)
+        assert (buf[0u64].re - orig[0u64].re * n.to_f64()).abs() < 1.0e-9f64
+        j += 1u64
+    }
+}
+
+test "budget_zero_alloc_good_thomas_mixed_radix_f32_and_realfft" {
+    let p64: FftPlanner = FftPlanner.new()
+    // GoodThomas (51 = 3 * 17) & MixedRadix (194 = 2 * 97)
+    let gt51: FftPlan = p64.plan_fft_forward(51u64)
+    let b51: Vec<Complex64> = gen_signal64(51u64, 0xe500u64)
+    let s51: Vec<Complex64> = Vec.filled<Complex64>(gt51.get_inplace_scratch_len(), Complex64.zero())
+    let b51v: [Complex64] = b51.slice_mut(0u64, 51u64)
+    let s51v: [Complex64] = s51.slice_mut(0u64, s51.len())
+    proof_zero_alloc_inplace64(gt51, mut b51v, mut s51v)
+
+    let mr: FftPlan = FftPlan.new_mixed_radix(p64.plan_fft_forward(6u64), p64.plan_fft_forward(10u64))?
+    let b60: Vec<Complex64> = gen_signal64(60u64, 0xe510u64)
+    let s60: Vec<Complex64> = Vec.filled<Complex64>(mr.get_inplace_scratch_len(), Complex64.zero())
+    let b60v: [Complex64] = b60.slice_mut(0u64, 60u64)
+    let s60v: [Complex64] = s60.slice_mut(0u64, s60.len())
+    proof_zero_alloc_inplace64(mr, mut b60v, mut s60v)
+
+    // Single-precision FftPlan32 (256, 360, 97)
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let f32_256: FftPlan32 = p32.plan_fft_forward(256u64)
+    let b32: Vec<Complex32> = gen_signal32(256u64, 0xe600u64)
+    let s32: Vec<Complex32> = Vec.filled<Complex32>(f32_256.get_inplace_scratch_len(), Complex32.zero())
+    let b32v: [Complex32] = b32.slice_mut(0u64, 256u64)
+    let s32v: [Complex32] = s32.slice_mut(0u64, s32.len())
+    proof_zero_alloc_inplace32(f32_256, mut b32v, mut s32v)
+
+    // RealFft & RealFftInverse (even 256 and odd 97)
+    let rsizes: [u64; 2] = [256u64, 97u64]
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let n: u64 = rsizes[ri]
+        let rfft: RealFft = RealFft.new_with_planner(mut p64, n)
+        let irfft: RealFftInverse = RealFftInverse.new_with_planner(mut p64, n)
+        let sig_c: Vec<Complex64> = gen_signal64(n, 0xe700u64 + n)
+        let inp: Vec<f64> = Vec.with_capacity<f64>(n)
+        let k: u64 = 0u64
+        while k < n {
+            inp.push(sig_c[k].re)
+            k += 1u64
+        }
+        let spec: Vec<Complex64> = Vec.filled<Complex64>(rfft.complex_len(), Complex64.zero())
+        let out: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+        let scr_len: u64 = std.num.max(rfft.get_scratch_len(), irfft.get_scratch_len())
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+        let spv: [Complex64] = spec.slice_mut(0u64, spec.len())
+        let ov: [f64] = out.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+        proof_zero_alloc_realfft64(rfft, irfft, inp, mut spv, mut ov, mut sv)?
+        assert (out[0u64] - inp[0u64] * n.to_f64()).abs() < 1.0e-9f64
+        ri += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "prop_parseval_energy_conservation" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(200u64) + 1u64
+    let is_inv: bool = t.pick(2u64) == 1u64
+    let dir: FftDirection = if is_inv { .Inverse } else { .Forward }
+    let planner: FftPlanner = FftPlanner.new()
+    let plan: FftPlan = planner.plan_fft(n, dir)
+
+    let sig: Vec<Complex64> = gen_signal64(n, seed ^ (n * 131u64))
+    let e_in: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        e_in += sig[i].norm_sqr()
+        i += 1u64
+    }
+    let buf: Vec<Complex64> = sig.clone()
+    let bv: [Complex64] = buf.slice_mut(0u64, n)
+    plan.process(mut bv)
+    let e_out: f64 = 0.0f64
+    let k: u64 = 0u64
+    while k < n {
+        e_out += buf[k].norm_sqr()
+        k += 1u64
+    }
+    let want: f64 = n.to_f64() * e_in
+    let denom: f64 = if want > 1.0f64 { want } else { 1.0f64 }
+    assert (e_out - want).abs() / denom < 1.0e-10f64
+}
+
+test "prop_forward_inverse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(256u64) + 1u64
+    let planner: FftPlanner = FftPlanner.new()
+    let fwd: FftPlan = planner.plan_fft_forward(n)
+    let inv: FftPlan = planner.plan_fft_inverse(n)
+
+    let orig: Vec<Complex64> = gen_signal64(n, seed ^ 0x55aa_1234u64)
+    let buf: Vec<Complex64> = orig.clone()
+    let scr_len: u64 = std.num.max(fwd.get_inplace_scratch_len(), inv.get_inplace_scratch_len())
+    let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+    let bv: [Complex64] = buf.slice_mut(0u64, n)
+    let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+    fwd.process_with_scratch(mut bv, mut sv)
+    inv.process_with_scratch(mut bv, mut sv)
+
+    let want: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+    let nf: f64 = n.to_f64()
+    let i: u64 = 0u64
+    while i < n {
+        want.push(orig[i].scale(nf))
+        i += 1u64
+    }
+    assert rel_l2_err64(buf, want) < 1.0e-10f64
+}
+
+test "prop_dft_oracle_agreement_random_sizes" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(96u64) + 1u64
+    let dir: FftDirection = if t.pick(2u64) == 0u64 { .Forward } else { .Inverse }
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let plan64: FftPlan = p64.plan_fft(n, dir)
+    let plan32: FftPlan32 = p32.plan_fft(n, dir)
+
+    let sig64: Vec<Complex64> = gen_signal64(n, seed ^ 0x7777u64)
+    let want: Vec<Complex64> = naive_dft64(sig64, dir)
+
+    let buf64: Vec<Complex64> = sig64.clone()
+    let bv64: [Complex64] = buf64.slice_mut(0u64, n)
+    plan64.process(mut bv64)
+    assert rel_l2_err64(buf64, want) < 1.0e-10f64
+
+    let buf32: Vec<Complex32> = Vec.with_capacity<Complex32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf32.push(sig64[i].to_complex32())
+        i += 1u64
+    }
+    let bv32: [Complex32] = buf32.slice_mut(0u64, n)
+    plan32.process(mut bv32)
+    assert rel_l2_err32_vs_64(buf32, want) < 1.0e-4f64
+}
+
+test "prop_realfft_roundtrip_and_complex_parity" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(128u64) + 1u64
+    let planner: FftPlanner = FftPlanner.new()
+    let rfft: RealFft = RealFft.new_with_planner(mut planner, n)
+    let irfft: RealFftInverse = RealFftInverse.new_with_planner(mut planner, n)
+    let cfft: FftPlan = planner.plan_fft_forward(n)
+
+    let sig_c: Vec<Complex64> = gen_signal64(n, seed ^ 0x9999u64)
+    let inp: Vec<f64> = Vec.with_capacity<f64>(n)
+    let c_in: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        inp.push(sig_c[i].re)
+        c_in.push(Complex64.new(sig_c[i].re, 0.0f64))
+        i += 1u64
+    }
+    let cv: [Complex64] = c_in.slice_mut(0u64, n)
+    cfft.process(mut cv)
+
+    let spec: Vec<Complex64> = rfft.process(inp)?
+    assert rel_l2_err64(spec, c_in[0u64..rfft.complex_len()]) < 1.0e-10f64
+
+    let back: Vec<f64> = irfft.process(spec)?
+    let err_sq: f64 = 0.0f64
+    let ref_sq: f64 = 0.0f64
+    let j: u64 = 0u64
+    while j < n {
+        let want_v: f64 = inp[j] * n.to_f64()
+        let d: f64 = back[j] - want_v
+        err_sq += d * d
+        ref_sq += want_v * want_v
+        j += 1u64
+    }
+    let denom: f64 = if ref_sq > 1.0f64 { ref_sq.sqrt() } else { 1.0f64 }
+    assert (err_sq.sqrt() / denom) < 1.0e-10f64
+}

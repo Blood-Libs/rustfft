@@ -1,0 +1,2456 @@
+/// Double-precision (`Complex64`) FFT engine, planner, SIMD-accelerated
+/// Radix-4 and mixed-radix `RadixN` (2, 3, 4, 5, 6, 7), Good-Thomas,
+/// Mixed-Radix 6-step, Rader's prime algorithm, Bluestein's chirp-z algorithm,
+/// and direct DFT.
+///
+/// Hot paths (`process_with_scratch`, `process_outofplace_with_scratch`,
+/// `process_immutable_with_scratch`, `process_batch_with_scratch`) execute
+/// with ZERO heap allocations and ZERO trigonometric calls.
+namespace rustfft
+
+// ---------------------------------------------------------------------------
+// 1. FftPlan & FftPlanner Structures
+// ---------------------------------------------------------------------------
+
+/// Precomputed double-precision (`f64`) FFT plan owning its twiddle tables,
+/// permutation tables, and sub-plans. Reuse across calls via `process_with_scratch`
+/// for zero heap allocations and zero trigonometric recomputation.
+pub struct FftPlan {
+    priv len: u64,
+    priv direction: FftDirection,
+    priv algo: PlanAlgorithm,
+    priv inplace_scratch_len: u64,
+    priv outofplace_scratch_len: u64,
+    priv immut_scratch_len: u64,
+    priv base_len: u64,
+    priv width: u64,
+    priv height: u64,
+    priv factors: Vec<u8>,
+    priv perm: Vec<u64>,
+    priv tw_re: Vec<f64>,
+    priv tw_im: Vec<f64>,
+    priv extra_re: Vec<f64>,
+    priv extra_im: Vec<f64>,
+    priv sub_plans: Vec<FftPlan>,
+}
+
+/// Returns the planned FFT length `N`.
+@inline(always)
+pub fn FftPlan.len(plan: FftPlan) -> u64 {
+    plan.len
+}
+
+/// Returns `true` iff `plan.len() == 0`.
+@inline(always)
+pub fn FftPlan.is_empty(plan: FftPlan) -> bool {
+    plan.len == 0u64
+}
+
+/// Returns the transform direction (`Forward` or `Inverse`).
+@inline(always)
+pub fn FftPlan.fft_direction(plan: FftPlan) -> FftDirection {
+    plan.direction
+}
+
+/// Returns the algorithm selected for this plan.
+@inline(always)
+pub fn FftPlan.algorithm(plan: FftPlan) -> PlanAlgorithm {
+    plan.algo
+}
+
+/// Minimum scratch buffer length required by `process_with_scratch`.
+@inline(always)
+pub fn FftPlan.get_inplace_scratch_len(plan: FftPlan) -> u64 {
+    plan.inplace_scratch_len
+}
+
+/// Minimum scratch buffer length required by `process_outofplace_with_scratch`.
+@inline(always)
+pub fn FftPlan.get_outofplace_scratch_len(plan: FftPlan) -> u64 {
+    plan.outofplace_scratch_len
+}
+
+/// Minimum scratch buffer length required by `process_immutable_with_scratch`.
+@inline(always)
+pub fn FftPlan.get_immutable_scratch_len(plan: FftPlan) -> u64 {
+    plan.immut_scratch_len
+}
+
+/// Caching FFT planner for double-precision (`Complex64`) transforms.
+/// Caches precomputed plans keyed by `(len, direction)` so repeated planning
+/// requests skip trigonometric twiddle generation and factorization.
+pub struct FftPlanner {
+    priv cache: Map<u64, FftPlan>,
+}
+
+/// Creates a new empty `FftPlanner`.
+pub fn FftPlanner.new() -> FftPlanner {
+    FftPlanner { cache: Map.new<u64, FftPlan>() }
+}
+
+/// Number of cached `(len, direction)` plans held by this planner.
+pub fn FftPlanner.cached_len(planner: FftPlanner) -> u64 {
+    planner.cache.len()
+}
+
+/// Plans (or retrieves from cache) an FFT of size `len` in `direction`.
+pub fn FftPlanner.plan_fft(mut planner: FftPlanner, len: u64, direction: FftDirection) -> FftPlan {
+    let key: u64 = plan_cache_key(len, direction)
+    if planner.cache.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let plan: FftPlan = build_plan64(mut planner, len, direction)
+    planner.cache.insert(key, plan.clone())
+    plan
+}
+
+/// Plans a forward FFT of size `len`.
+pub fn FftPlanner.plan_fft_forward(mut planner: FftPlanner, len: u64) -> FftPlan {
+    planner.plan_fft(len, .Forward)
+}
+
+/// Plans an inverse FFT of size `len`.
+pub fn FftPlanner.plan_fft_inverse(mut planner: FftPlanner, len: u64) -> FftPlan {
+    planner.plan_fft(len, .Inverse)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Explicit Algorithm Plan Constructors
+// ---------------------------------------------------------------------------
+
+priv fn empty_plan64(len: u64, direction: FftDirection, algo: PlanAlgorithm) -> FftPlan {
+    FftPlan {
+        len,
+        direction,
+        algo,
+        inplace_scratch_len: 0u64,
+        outofplace_scratch_len: 0u64,
+        immut_scratch_len: 0u64,
+        base_len: len,
+        width: 0u64,
+        height: 0u64,
+        factors: [],
+        perm: [],
+        tw_re: [],
+        tw_im: [],
+        extra_re: [],
+        extra_im: [],
+        sub_plans: [],
+    }
+}
+
+priv fn butterfly_algo_for_len(len: u64) -> Option<PlanAlgorithm> {
+    if len == 0u64 {
+        .Some(.Empty)
+    } else if len == 1u64 {
+        .Some(.Butterfly1)
+    } else if len == 2u64 {
+        .Some(.Butterfly2)
+    } else if len == 3u64 {
+        .Some(.Butterfly3)
+    } else if len == 4u64 {
+        .Some(.Butterfly4)
+    } else if len == 5u64 {
+        .Some(.Butterfly5)
+    } else if len == 6u64 {
+        .Some(.Butterfly6)
+    } else if len == 7u64 {
+        .Some(.Butterfly7)
+    } else if len == 8u64 {
+        .Some(.Butterfly8)
+    } else if len == 9u64 {
+        .Some(.Butterfly9)
+    } else if len == 12u64 {
+        .Some(.Butterfly12)
+    } else if len == 16u64 {
+        .Some(.Butterfly16)
+    } else if len == 24u64 {
+        .Some(.Butterfly24)
+    } else if len == 32u64 {
+        .Some(.Butterfly32)
+    } else {
+        .None
+    }
+}
+
+/// Builds a direct O(N^2) DFT plan for any `len >= 0` (useful as a reference oracle or tiny sizes).
+pub fn FftPlan.new_dft(len: u64, direction: FftDirection) -> FftPlan {
+    if len == 0u64 {
+        return empty_plan64(0u64, direction, .Empty)
+    }
+    if len == 1u64 {
+        return empty_plan64(1u64, direction, .Butterfly1)
+    }
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(len)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let t: Complex64 = compute_twiddle64(i, len, direction)
+        tw_re.push(t.re)
+        tw_im.push(t.im)
+        i += 1u64
+    }
+    FftPlan {
+        len,
+        direction,
+        algo: .Dft,
+        inplace_scratch_len: len,
+        outofplace_scratch_len: 0u64,
+        immut_scratch_len: 0u64,
+        base_len: len,
+        width: 0u64,
+        height: 0u64,
+        factors: [],
+        perm: [],
+        tw_re,
+        tw_im,
+        extra_re: [],
+        extra_im: [],
+        sub_plans: [],
+    }
+}
+
+/// Appends blocked-by-4 SoA twiddle tables for one cross-FFT stage `(cols, radix)`
+/// matching `stage_radix*_64` sequential SIMD loads.
+priv fn append_stage_twiddles64(
+    mut tw_re: Vec<f64>,
+    mut tw_im: Vec<f64>,
+    cols: u64,
+    radix: u64,
+    direction: FftDirection,
+) {
+    let stage_len: u64 = cols * radix
+    let j: u64 = 0u64
+    while j + 4u64 <= cols {
+        let r: u64 = 1u64
+        while r < radix {
+            let t0: Complex64 = compute_twiddle64(r * j, stage_len, direction)
+            let t1: Complex64 = compute_twiddle64(r * (j + 1u64), stage_len, direction)
+            let t2: Complex64 = compute_twiddle64(r * (j + 2u64), stage_len, direction)
+            let t3: Complex64 = compute_twiddle64(r * (j + 3u64), stage_len, direction)
+            tw_re.push(t0.re)
+            tw_re.push(t1.re)
+            tw_re.push(t2.re)
+            tw_re.push(t3.re)
+            tw_im.push(t0.im)
+            tw_im.push(t1.im)
+            tw_im.push(t2.im)
+            tw_im.push(t3.im)
+            r += 1u64
+        }
+        j += 4u64
+    }
+    while j < cols {
+        let r: u64 = 1u64
+        while r < radix {
+            let t: Complex64 = compute_twiddle64(r * j, stage_len, direction)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            r += 1u64
+        }
+        j += 1u64
+    }
+}
+
+/// Internal builder for `Radix4` (`len = base_len * 4^k`, `k >= 1`, `base_len` a built-in butterfly).
+priv fn build_radix4_with_base64(base_len: u64, k: u64, direction: FftDirection) -> FftPlan {
+    let width: u64 = 1u64 << (k * 2u64)
+    let len: u64 = base_len * width
+    let factors: Vec<u8> = Vec.with_capacity<u8>(k)
+    let fi: u64 = 0u64
+    while fi < k {
+        factors.push(4u8)
+        fi += 1u64
+    }
+    // Precompute base-4 digit-reversal permutation of length `width`
+    let perm: Vec<u64> = Vec.with_capacity<u64>(width)
+    let col: u64 = 0u64
+    while col < width {
+        let v: u64 = col
+        let rev: u64 = 0u64
+        let d: u64 = 0u64
+        while d < k {
+            rev = (rev << 2u64) | (v & 3u64)
+            v = v >> 2u64
+            d += 1u64
+        }
+        perm.push(rev)
+        col += 1u64
+    }
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(len)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(len)
+    let cols: u64 = base_len
+    while cols < len {
+        append_stage_twiddles64(mut tw_re, mut tw_im, cols, 4u64, direction)
+        cols = cols * 4u64
+    }
+    FftPlan {
+        len,
+        direction,
+        algo: .Radix4,
+        inplace_scratch_len: len,
+        outofplace_scratch_len: 0u64,
+        immut_scratch_len: 0u64,
+        base_len,
+        width,
+        height: base_len,
+        factors,
+        perm,
+        tw_re,
+        tw_im,
+        extra_re: [],
+        extra_im: [],
+        sub_plans: [],
+    }
+}
+
+/// Builds a Radix-4 plan for any power-of-two `len`. Fails with `FftError.InvalidLength` otherwise.
+pub fn FftPlan.new_radix4(len: u64, direction: FftDirection) -> FftPlan fails { FftError } {
+    if !is_power_of_two(len) {
+        fail .InvalidLength
+    }
+    if butterfly_algo_for_len(len) is .Some(algo) {
+        return empty_plan64(len, direction, algo)
+    }
+    let p: u64 = std.u64.trailing_zeros(len)
+    if (p & 1u64) == 0u64 {
+        build_radix4_with_base64(16u64, (p - 4u64) >> 1u64, direction)
+    } else {
+        build_radix4_with_base64(32u64, (p - 5u64) >> 1u64, direction)
+    }
+}
+
+/// Internal builder for `RadixN` (`len = base_len * prod(factors)`, `factors` in `{2,3,4,5,6,7}`).
+priv fn build_radixn64(base_len: u64, move factors: Vec<u8>, direction: FftDirection) -> FftPlan {
+    let width: u64 = 1u64
+    let fi: u64 = 0u64
+    while fi < factors.len() {
+        width = width * factors[fi].to_u64()
+        fi += 1u64
+    }
+    let len: u64 = base_len * width
+
+    // Reversed factor sequence for `reverse_remainders`
+    let rev_factors: Vec<u8> = Vec.with_capacity<u8>(factors.len())
+    let ri: u64 = factors.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        rev_factors.push(factors[ri])
+    }
+
+    let perm: Vec<u64> = Vec.with_capacity<u64>(width)
+    let col: u64 = 0u64
+    while col < width {
+        perm.push(reverse_remainders(col, rev_factors))
+        col += 1u64
+    }
+
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(len)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(len)
+    let cols: u64 = base_len
+    let si: u64 = 0u64
+    while si < factors.len() {
+        let r: u64 = factors[si].to_u64()
+        append_stage_twiddles64(mut tw_re, mut tw_im, cols, r, direction)
+        cols = cols * r
+        si += 1u64
+    }
+
+    FftPlan {
+        len,
+        direction,
+        algo: .RadixN,
+        inplace_scratch_len: len,
+        outofplace_scratch_len: 0u64,
+        immut_scratch_len: 0u64,
+        base_len,
+        width,
+        height: base_len,
+        factors,
+        perm,
+        tw_re,
+        tw_im,
+        extra_re: [],
+        extra_im: [],
+        sub_plans: [],
+    }
+}
+
+/// Builds a Good-Thomas prime-factor plan for coprime `width_plan.len()` and `height_plan.len()`.
+pub fn FftPlan.new_good_thomas(
+    move width_plan: FftPlan,
+    move height_plan: FftPlan,
+) -> FftPlan fails { FftError } {
+    let w: u64 = width_plan.len
+    let h: u64 = height_plan.len
+    if w == 0u64 || h == 0u64 || gcd_u64(w, h) != 1u64 || width_plan.direction != height_plan.direction {
+        fail .InvalidLength
+    }
+    let direction: FftDirection = width_plan.direction
+    let len: u64 = w * h
+    let w_inv: u64 = mod_inverse_u64(w, h)
+    let h_inv: u64 = mod_inverse_u64(h, w)
+
+    // Precompute input_map (0..len) and output_map (len..2*len)
+    let perm: Vec<u64> = Vec.with_capacity<u64>(len * 2u64)
+    let i: u64 = 0u64
+    while i < len {
+        let x: u64 = i % w
+        let y: u64 = i / w
+        perm.push((x * h + y * w) % len)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < len {
+        let y: u64 = j % h
+        let x: u64 = j / h
+        perm.push((x * h * h_inv + y * w * w_inv) % len)
+        j += 1u64
+    }
+
+    let sub_scr: u64 = std.num.max(width_plan.inplace_scratch_len, height_plan.inplace_scratch_len)
+    let inplace_scratch_len: u64 = len + sub_scr
+    let outofplace_scratch_len: u64 = len + sub_scr
+    let immut_scratch_len: u64 = len + sub_scr
+
+    let sub_plans: Vec<FftPlan> = []
+    sub_plans.push(move width_plan)
+    sub_plans.push(move height_plan)
+
+    FftPlan {
+        len,
+        direction,
+        algo: .GoodThomas,
+        inplace_scratch_len,
+        outofplace_scratch_len,
+        immut_scratch_len,
+        base_len: 0u64,
+        width: w,
+        height: h,
+        factors: [],
+        perm,
+        tw_re: [],
+        tw_im: [],
+        extra_re: [],
+        extra_im: [],
+        sub_plans,
+    }
+}
+
+/// Builds a Mixed-Radix 6-step plan for `width_plan.len() * height_plan.len()`.
+pub fn FftPlan.new_mixed_radix(
+    move width_plan: FftPlan,
+    move height_plan: FftPlan,
+) -> FftPlan fails { FftError } {
+    let w: u64 = width_plan.len
+    let h: u64 = height_plan.len
+    if w == 0u64 || h == 0u64 || width_plan.direction != height_plan.direction {
+        fail .InvalidLength
+    }
+    let direction: FftDirection = width_plan.direction
+    let len: u64 = w * h
+
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(len)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(len)
+    let x: u64 = 0u64
+    while x < w {
+        let y: u64 = 0u64
+        while y < h {
+            let t: Complex64 = compute_twiddle64(x * y, len, direction)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            y += 1u64
+        }
+        x += 1u64
+    }
+
+    let h_in: u64 = height_plan.inplace_scratch_len
+    let w_in: u64 = width_plan.inplace_scratch_len
+    let sub_scr: u64 = std.num.max(h_in, w_in)
+    let inplace_scratch_len: u64 = len + sub_scr
+    let outofplace_scratch_len: u64 = len + sub_scr
+    let immut_scratch_len: u64 = len + sub_scr
+
+    let sub_plans: Vec<FftPlan> = []
+    sub_plans.push(move width_plan)
+    sub_plans.push(move height_plan)
+
+    FftPlan {
+        len,
+        direction,
+        algo: .MixedRadix,
+        inplace_scratch_len,
+        outofplace_scratch_len,
+        immut_scratch_len,
+        base_len: 0u64,
+        width: w,
+        height: h,
+        factors: [],
+        perm: [],
+        tw_re,
+        tw_im,
+        extra_re: [],
+        extra_im: [],
+        sub_plans,
+    }
+}
+
+/// Builds a Rader's algorithm plan for prime `len >= 3` given `inner_fft` of length `len - 1`.
+pub fn FftPlan.new_rader_with_inner(move inner_fft: FftPlan) -> FftPlan fails { FftError } {
+    let m: u64 = inner_fft.len
+    let len: u64 = m + 1u64
+    if m < 2u64 || !is_prime_u64(len) {
+        fail .InvalidLength
+    }
+    let direction: FftDirection = inner_fft.direction
+    let .Some(g) = primitive_root(len) else {
+        fail .InvalidLength
+    }
+    let g_inv: u64 = mod_inverse_u64(g, len)
+
+    // Precompute in_perm (0..m) and out_perm (m..2*m)
+    let perm: Vec<u64> = Vec.with_capacity<u64>(m * 2u64)
+    let in_idx: u64 = 1u64
+    let k: u64 = 0u64
+    while k < m {
+        in_idx = mul_mod_u64(in_idx, g, len)
+        perm.push(in_idx)
+        k += 1u64
+    }
+    let out_idx: u64 = 1u64
+    let k2: u64 = 0u64
+    while k2 < m {
+        out_idx = mul_mod_u64(out_idx, g_inv, len)
+        perm.push(out_idx)
+        k2 += 1u64
+    }
+
+    // Precompute inner FFT of scaled twiddles
+    let scale: f64 = 1.0f64 / m.to_f64()
+    let inner_in: Vec<Complex64> = Vec.with_capacity<Complex64>(m)
+    let tw_idx: u64 = 1u64
+    let ki: u64 = 0u64
+    while ki < m {
+        let tw: Complex64 = compute_twiddle64(tw_idx, len, direction)
+        inner_in.push(tw.scale(scale))
+        tw_idx = mul_mod_u64(tw_idx, g_inv, len)
+        ki += 1u64
+    }
+    let init_scr: Vec<Complex64> = Vec.filled<Complex64>(inner_fft.inplace_scratch_len, Complex64.zero())
+    let iv: [Complex64] = inner_in.slice_mut(0u64, m)
+    let sv: [Complex64] = init_scr.slice_mut(0u64, init_scr.len())
+    inner_fft.process_with_scratch(mut iv, mut sv)
+
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(m)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(m)
+    let t_i: u64 = 0u64
+    while t_i < m {
+        tw_re.push(inner_in[t_i].re)
+        tw_im.push(inner_in[t_i].im)
+        t_i += 1u64
+    }
+
+    let scr_len: u64 = m + inner_fft.inplace_scratch_len
+    let sub_plans: Vec<FftPlan> = []
+    sub_plans.push(move inner_fft)
+
+    FftPlan {
+        len,
+        direction,
+        algo: .Rader,
+        inplace_scratch_len: scr_len,
+        outofplace_scratch_len: scr_len,
+        immut_scratch_len: scr_len,
+        base_len: m,
+        width: g,
+        height: g_inv,
+        factors: [],
+        perm,
+        tw_re,
+        tw_im,
+        extra_re: [],
+        extra_im: [],
+        sub_plans,
+    }
+}
+
+/// Convenience constructor building Rader's algorithm directly for any prime `len >= 3`.
+pub fn FftPlan.new_rader(len: u64, direction: FftDirection) -> FftPlan fails { FftError } {
+    if len < 3u64 || !is_prime_u64(len) {
+        fail .InvalidLength
+    }
+    let planner: FftPlanner = FftPlanner.new()
+    let inner: FftPlan = planner.plan_fft(len - 1u64, direction)
+    FftPlan.new_rader_with_inner(move inner)?
+}
+
+/// Builds a Bluestein chirp-z plan for arbitrary `len >= 1` given `inner_fft` with `inner_fft.len() >= 2*len - 1`.
+pub fn FftPlan.new_bluestein_with_inner(
+    len: u64,
+    move inner_fft: FftPlan,
+) -> FftPlan fails { FftError } {
+    if len == 0u64 {
+        return empty_plan64(0u64, inner_fft.direction, .Empty)
+    }
+    let m: u64 = inner_fft.len
+    if m < 2u64 * len - 1u64 {
+        fail .InvalidLength
+    }
+    let direction: FftDirection = inner_fft.direction
+    let opp: FftDirection = direction.opposite()
+    let scale: f64 = 1.0f64 / m.to_f64()
+
+    // Precompute chirp kernel FFT
+    let inner_in: Vec<Complex64> = Vec.filled<Complex64>(m, Complex64.zero())
+    inner_in[0u64] = compute_bluestein_twiddle64(0u64, len, opp).scale(scale)
+    let i: u64 = 1u64
+    while i < len {
+        let t: Complex64 = compute_bluestein_twiddle64(i, len, opp).scale(scale)
+        inner_in[i] = t
+        inner_in[m - i] = t
+        i += 1u64
+    }
+    let init_scr: Vec<Complex64> = Vec.filled<Complex64>(inner_fft.inplace_scratch_len, Complex64.zero())
+    let iv: [Complex64] = inner_in.slice_mut(0u64, m)
+    let sv: [Complex64] = init_scr.slice_mut(0u64, init_scr.len())
+    inner_fft.process_with_scratch(mut iv, mut sv)
+
+    let extra_re: Vec<f64> = Vec.with_capacity<f64>(m)
+    let extra_im: Vec<f64> = Vec.with_capacity<f64>(m)
+    let mi: u64 = 0u64
+    while mi < m {
+        extra_re.push(inner_in[mi].re)
+        extra_im.push(inner_in[mi].im)
+        mi += 1u64
+    }
+
+    // Precompute input/output chirp twiddles
+    let tw_re: Vec<f64> = Vec.with_capacity<f64>(len)
+    let tw_im: Vec<f64> = Vec.with_capacity<f64>(len)
+    let ti: u64 = 0u64
+    while ti < len {
+        let tw: Complex64 = compute_bluestein_twiddle64(ti, len, direction)
+        tw_re.push(tw.re)
+        tw_im.push(tw.im)
+        ti += 1u64
+    }
+
+    let scr_len: u64 = m + inner_fft.inplace_scratch_len
+    let sub_plans: Vec<FftPlan> = []
+    sub_plans.push(move inner_fft)
+
+    FftPlan {
+        len,
+        direction,
+        algo: .Bluestein,
+        inplace_scratch_len: scr_len,
+        outofplace_scratch_len: scr_len,
+        immut_scratch_len: scr_len,
+        base_len: m,
+        width: 0u64,
+        height: 0u64,
+        factors: [],
+        perm: [],
+        tw_re,
+        tw_im,
+        extra_re,
+        extra_im,
+        sub_plans,
+    }
+}
+
+/// Convenience constructor building Bluestein's chirp-z plan directly for any `len >= 1`.
+pub fn FftPlan.new_bluestein(len: u64, direction: FftDirection) -> FftPlan fails { FftError } {
+    if len == 0u64 {
+        return empty_plan64(0u64, direction, .Empty)
+    }
+    let m: u64 = bluestein_inner_len(len)
+    let planner: FftPlanner = FftPlanner.new()
+    let inner: FftPlan = planner.plan_fft(m, direction)
+    FftPlan.new_bluestein_with_inner(len, move inner)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Planner Factorization Logic
+// ---------------------------------------------------------------------------
+
+priv fn plan_smooth64(len: u64, direction: FftDirection) -> FftPlan {
+    // Count powers of 2, 3, 5, 7
+    let n: u64 = len
+    let p2: u64 = std.u64.trailing_zeros(n)
+    n = n >> p2
+    let p3: u64 = 0u64
+    while n % 3u64 == 0u64 {
+        p3 += 1u64
+        n = n / 3u64
+    }
+    let p5: u64 = 0u64
+    while n % 5u64 == 0u64 {
+        p5 += 1u64
+        n = n / 5u64
+    }
+    let p7: u64 = 0u64
+    while n % 7u64 == 0u64 {
+        p7 += 1u64
+        n = n / 7u64
+    }
+
+    // Pure power of 2 or 3 * power of 2 -> dedicated Radix4
+    if p5 == 0u64 && p7 == 0u64 && p3 <= 1u64 {
+        if p3 == 0u64 {
+            if (p2 & 1u64) == 0u64 {
+                return build_radix4_with_base64(16u64, (p2 - 4u64) >> 1u64, direction)
+            } else {
+                return build_radix4_with_base64(32u64, (p2 - 5u64) >> 1u64, direction)
+            }
+        } else if p2 >= 4u64 {
+            if (p2 & 1u64) == 0u64 {
+                return build_radix4_with_base64(12u64, (p2 - 2u64) >> 1u64, direction)
+            } else {
+                return build_radix4_with_base64(24u64, (p2 - 3u64) >> 1u64, direction)
+            }
+        }
+    }
+
+    // Choose optimal built-in butterfly base for general 7-smooth RadixN
+    let base_len: u64 = if p2 >= 3u64 && p3 >= 1u64 {
+        24u64
+    } else if p2 >= 2u64 && p3 >= 1u64 {
+        12u64
+    } else if p2 >= 1u64 && p3 >= 1u64 {
+        6u64
+    } else if p2 >= 4u64 {
+        16u64
+    } else if p2 == 3u64 {
+        8u64
+    } else if p2 == 2u64 {
+        4u64
+    } else if p3 >= 2u64 {
+        9u64
+    } else if p7 >= 1u64 {
+        7u64
+    } else if p5 >= 1u64 {
+        5u64
+    } else if p3 >= 1u64 {
+        3u64
+    } else {
+        2u64
+    }
+
+    let rem: u64 = len / base_len
+    if is_power_of_two(rem) {
+        let bits: u64 = std.u64.trailing_zeros(rem)
+        if bits >= 2u64 && (bits & 1u64) == 0u64 {
+            return build_radix4_with_base64(base_len, bits >> 1u64, direction)
+        }
+    }
+
+    let factors: Vec<u8> = []
+    while rem % 7u64 == 0u64 {
+        factors.push(7u8)
+        rem = rem / 7u64
+    }
+    while rem % 6u64 == 0u64 {
+        factors.push(6u8)
+        rem = rem / 6u64
+    }
+    while rem % 5u64 == 0u64 {
+        factors.push(5u8)
+        rem = rem / 5u64
+    }
+    while rem % 3u64 == 0u64 {
+        factors.push(3u8)
+        rem = rem / 3u64
+    }
+    let rem_bits: u64 = std.u64.trailing_zeros(rem)
+    if (rem_bits & 1u64) == 1u64 {
+        factors.push(2u8)
+    }
+    let r4_cnt: u64 = rem_bits >> 1u64
+    let r4_i: u64 = 0u64
+    while r4_i < r4_cnt {
+        factors.push(4u8)
+        r4_i += 1u64
+    }
+    build_radixn64(base_len, move factors, direction)
+}
+
+priv fn build_plan64(mut planner: FftPlanner, len: u64, direction: FftDirection) -> FftPlan {
+    if butterfly_algo_for_len(len) is .Some(algo) {
+        return empty_plan64(len, direction, algo)
+    }
+    if is_7_smooth(len) {
+        return plan_smooth64(len, direction)
+    }
+    if is_prime_u64(len) {
+        if is_7_smooth(len - 1u64) {
+            let inner: FftPlan = planner.plan_fft(len - 1u64, direction)
+            return FftPlan.new_rader_with_inner(move inner) ?? FftPlan.new_dft(len, direction)
+        }
+        let m: u64 = bluestein_inner_len(len)
+        let inner: FftPlan = planner.plan_fft(m, direction)
+        return FftPlan.new_bluestein_with_inner(len, move inner) ?? FftPlan.new_dft(len, direction)
+    }
+    let (w, h): (u64, u64) = factor_balanced_pair(len)
+    let wp: FftPlan = planner.plan_fft(w, direction)
+    let hp: FftPlan = planner.plan_fft(h, direction)
+    if gcd_u64(w, h) == 1u64 && len <= 1024u64 {
+        return FftPlan.new_good_thomas(move wp, move hp) ?? FftPlan.new_dft(len, direction)
+    }
+    FftPlan.new_mixed_radix(move wp, move hp) ?? FftPlan.new_dft(len, direction)
+}
+
+// ---------------------------------------------------------------------------
+// 4. SIMD 4-Wide Cross-FFT Butterfly Kernels (f64x4)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn load4_c64(src: [Complex64], p: u64) -> (simd<f64, 4>, simd<f64, 4>) {
+    let a0: Complex64 = src[p]
+    let a1: Complex64 = src[p + 1u64]
+    let a2: Complex64 = src[p + 2u64]
+    let a3: Complex64 = src[p + 3u64]
+    (
+        std.simd.f64x4.from_array([a0.re, a1.re, a2.re, a3.re]),
+        std.simd.f64x4.from_array([a0.im, a1.im, a2.im, a3.im]),
+    )
+}
+
+@inline(always)
+priv fn store4_c64(mut dst: [Complex64], p: u64, vr: simd<f64, 4>, vi: simd<f64, 4>) {
+    let rs: [f64; 4] = std.simd.f64x4.to_array(vr)
+    let is: [f64; 4] = std.simd.f64x4.to_array(vi)
+    dst[p] = Complex64 { re: rs[0u64], im: is[0u64] }
+    dst[p + 1u64] = Complex64 { re: rs[1u64], im: is[1u64] }
+    dst[p + 2u64] = Complex64 { re: rs[2u64], im: is[2u64] }
+    dst[p + 3u64] = Complex64 { re: rs[3u64], im: is[3u64] }
+}
+
+/// Radix-4 cross-FFT stage operating in-place on `data[base..base+len]`.
+priv fn stage_radix4_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let stride: u64 = cols * 4u64
+    let is_fwd: bool = dir == .Forward
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let c2: u64 = c1 + cols
+        let c3: u64 = c2 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        if is_fwd {
+            while j + 4u64 <= cols {
+                let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+                let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+                let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+                let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c3 + j)
+
+                let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+                let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+                let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+                let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+                let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+                let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+
+                let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+                let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+                let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+                let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+                let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+                let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+
+                let t0r: simd<f64, 4> = x0r + x2r
+                let t0i: simd<f64, 4> = x0i + x2i
+                let t2r: simd<f64, 4> = x0r - x2r
+                let t2i: simd<f64, 4> = x0i - x2i
+                let t1r: simd<f64, 4> = x1r + x3r
+                let t1i: simd<f64, 4> = x1i + x3i
+                let dr: simd<f64, 4> = x1r - x3r
+                let di: simd<f64, 4> = x1i - x3i
+
+                store4_c64(mut data, c0 + j, t0r + t1r, t0i + t1i)
+                store4_c64(mut data, c1 + j, t2r + di, t2i - dr)
+                store4_c64(mut data, c2 + j, t0r - t1r, t0i - t1i)
+                store4_c64(mut data, c3 + j, t2r - di, t2i + dr)
+
+                j += 4u64
+                tw += 12u64
+            }
+        } else {
+            while j + 4u64 <= cols {
+                let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+                let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+                let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+                let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c3 + j)
+
+                let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+                let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+                let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+                let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+                let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+                let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+
+                let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+                let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+                let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+                let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+                let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+                let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+
+                let t0r: simd<f64, 4> = x0r + x2r
+                let t0i: simd<f64, 4> = x0i + x2i
+                let t2r: simd<f64, 4> = x0r - x2r
+                let t2i: simd<f64, 4> = x0i - x2i
+                let t1r: simd<f64, 4> = x1r + x3r
+                let t1i: simd<f64, 4> = x1i + x3i
+                let dr: simd<f64, 4> = x1r - x3r
+                let di: simd<f64, 4> = x1i - x3i
+
+                store4_c64(mut data, c0 + j, t0r + t1r, t0i + t1i)
+                store4_c64(mut data, c1 + j, t2r - di, t2i + dr)
+                store4_c64(mut data, c2 + j, t0r - t1r, t0i - t1i)
+                store4_c64(mut data, c3 + j, t2r + di, t2i - dr)
+
+                j += 4u64
+                tw += 12u64
+            }
+        }
+        while j < cols {
+            let x0: Complex64 = data[c0 + j]
+            let x1: Complex64 = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            let x2: Complex64 = data[c2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+            let x3: Complex64 = data[c3 + j].mul(Complex64 { re: tw_re[tw + 2u64], im: tw_im[tw + 2u64] })
+            let (y0, y1, y2, y3): (Complex64, Complex64, Complex64, Complex64) = bf4_quad64(x0, x1, x2, x3, dir)
+            data[c0 + j] = y0
+            data[c1 + j] = y1
+            data[c2 + j] = y2
+            data[c3 + j] = y3
+            j += 1u64
+            tw += 3u64
+        }
+        chunk += stride
+    }
+}
+
+/// Final Radix-4 cross-FFT stage reading from `src[src_base..+len]` and writing directly to `dst[dst_base..+len]`.
+priv fn stage_radix4_copy64(
+    src: [Complex64],
+    src_base: u64,
+    mut dst: [Complex64],
+    dst_base: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let s0: u64 = src_base
+    let s1: u64 = s0 + cols
+    let s2: u64 = s1 + cols
+    let s3: u64 = s2 + cols
+    let d0: u64 = dst_base
+    let d1: u64 = d0 + cols
+    let d2: u64 = d1 + cols
+    let d3: u64 = d2 + cols
+    let tw: u64 = tw_base
+    let j: u64 = 0u64
+    if dir == .Forward {
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s2 + j)
+            let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s3 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+            let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+            let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+            let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+            let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+
+            let t0r: simd<f64, 4> = x0r + x2r
+            let t0i: simd<f64, 4> = x0i + x2i
+            let t2r: simd<f64, 4> = x0r - x2r
+            let t2i: simd<f64, 4> = x0i - x2i
+            let t1r: simd<f64, 4> = x1r + x3r
+            let t1i: simd<f64, 4> = x1i + x3i
+            let dr: simd<f64, 4> = x1r - x3r
+            let di: simd<f64, 4> = x1i - x3i
+
+            store4_c64(mut dst, d0 + j, t0r + t1r, t0i + t1i)
+            store4_c64(mut dst, d1 + j, t2r + di, t2i - dr)
+            store4_c64(mut dst, d2 + j, t0r - t1r, t0i - t1i)
+            store4_c64(mut dst, d3 + j, t2r - di, t2i + dr)
+
+            j += 4u64
+            tw += 12u64
+        }
+    } else {
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s2 + j)
+            let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(src, s3 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+            let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+            let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+            let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+            let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+
+            let t0r: simd<f64, 4> = x0r + x2r
+            let t0i: simd<f64, 4> = x0i + x2i
+            let t2r: simd<f64, 4> = x0r - x2r
+            let t2i: simd<f64, 4> = x0i - x2i
+            let t1r: simd<f64, 4> = x1r + x3r
+            let t1i: simd<f64, 4> = x1i + x3i
+            let dr: simd<f64, 4> = x1r - x3r
+            let di: simd<f64, 4> = x1i - x3i
+
+            store4_c64(mut dst, d0 + j, t0r + t1r, t0i + t1i)
+            store4_c64(mut dst, d1 + j, t2r - di, t2i + dr)
+            store4_c64(mut dst, d2 + j, t0r - t1r, t0i - t1i)
+            store4_c64(mut dst, d3 + j, t2r + di, t2i - dr)
+
+            j += 4u64
+            tw += 12u64
+        }
+    }
+    while j < cols {
+        let x0: Complex64 = src[s0 + j]
+        let x1: Complex64 = src[s1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+        let x2: Complex64 = src[s2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+        let x3: Complex64 = src[s3 + j].mul(Complex64 { re: tw_re[tw + 2u64], im: tw_im[tw + 2u64] })
+        let (y0, y1, y2, y3): (Complex64, Complex64, Complex64, Complex64) = bf4_quad64(x0, x1, x2, x3, dir)
+        dst[d0 + j] = y0
+        dst[d1 + j] = y1
+        dst[d2 + j] = y2
+        dst[d3 + j] = y3
+        j += 1u64
+        tw += 3u64
+    }
+}
+
+/// Radix-2 cross-FFT stage in-place on `data[base..base+len]`.
+priv fn stage_radix2_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+) {
+    let stride: u64 = cols * 2u64
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            store4_c64(mut data, c0 + j, x0r + x1r, x0i + x1i)
+            store4_c64(mut data, c1 + j, x0r - x1r, x0i - x1i)
+            j += 4u64
+            tw += 4u64
+        }
+        while j < cols {
+            let x0: Complex64 = data[c0 + j]
+            let x1: Complex64 = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            data[c0 + j] = x0.add(x1)
+            data[c1 + j] = x0.sub(x1)
+            j += 1u64
+            tw += 1u64
+        }
+        chunk += stride
+    }
+}
+
+/// Radix-3 cross-FFT stage in-place on `data[base..base+len]`.
+priv fn stage_radix3_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let stride: u64 = cols * 3u64
+    let s3: f64 = dir_sign64(dir) * BF64_SQRT3_2
+    let half_v: simd<f64, 4> = std.simd.f64x4.splat(0.5f64)
+    let s3_v: simd<f64, 4> = std.simd.f64x4.splat(s3)
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let c2: u64 = c1 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+
+            let xpr: simd<f64, 4> = x1r + x2r
+            let xpi: simd<f64, 4> = x1i + x2i
+            let xnr: simd<f64, 4> = x1r - x2r
+            let xni: simd<f64, 4> = x1i - x2i
+
+            let tar: simd<f64, 4> = x0r - half_v * xpr
+            let tai: simd<f64, 4> = x0i - half_v * xpi
+            let tbr: simd<f64, 4> = -(s3_v * xni)
+            let tbi: simd<f64, 4> = s3_v * xnr
+
+            store4_c64(mut data, c0 + j, x0r + xpr, x0i + xpi)
+            store4_c64(mut data, c1 + j, tar + tbr, tai + tbi)
+            store4_c64(mut data, c2 + j, tar - tbr, tai - tbi)
+
+            j += 4u64
+            tw += 8u64
+        }
+        while j < cols {
+            let x0: Complex64 = data[c0 + j]
+            let x1: Complex64 = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            let x2: Complex64 = data[c2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+            let (y0, y1, y2): (Complex64, Complex64, Complex64) = bf3_triple64(x0, x1, x2, s3)
+            data[c0 + j] = y0
+            data[c1 + j] = y1
+            data[c2 + j] = y2
+            j += 1u64
+            tw += 2u64
+        }
+        chunk += stride
+    }
+}
+
+/// Radix-5 cross-FFT stage in-place on `data[base..base+len]`.
+priv fn stage_radix5_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let stride: u64 = cols * 5u64
+    let sign: f64 = dir_sign64(dir)
+    let c1v: simd<f64, 4> = std.simd.f64x4.splat(BF64_C5_1)
+    let c2v: simd<f64, 4> = std.simd.f64x4.splat(BF64_C5_2)
+    let s1v: simd<f64, 4> = std.simd.f64x4.splat(sign * BF64_S5_1)
+    let s2v: simd<f64, 4> = std.simd.f64x4.splat(sign * BF64_S5_2)
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let c2: u64 = c1 + cols
+        let c3: u64 = c2 + cols
+        let c4: u64 = c3 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+            let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c3 + j)
+            let (a4r, a4i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c4 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+            let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+            let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+            let w4r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 12u64)
+            let w4i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 12u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+            let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+            let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+            let x4r: simd<f64, 4> = a4r * w4r - a4i * w4i
+            let x4i: simd<f64, 4> = a4r * w4i + a4i * w4r
+
+            let x14pr: simd<f64, 4> = x1r + x4r
+            let x14pi: simd<f64, 4> = x1i + x4i
+            let x14nr: simd<f64, 4> = x1r - x4r
+            let x14ni: simd<f64, 4> = x1i - x4i
+            let x23pr: simd<f64, 4> = x2r + x3r
+            let x23pi: simd<f64, 4> = x2i + x3i
+            let x23nr: simd<f64, 4> = x2r - x3r
+            let x23ni: simd<f64, 4> = x2i - x3i
+
+            store4_c64(mut data, c0 + j, x0r + x14pr + x23pr, x0i + x14pi + x23pi)
+
+            let b14ra: simd<f64, 4> = x0r + c1v * x14pr + c2v * x23pr
+            let b14rb: simd<f64, 4> = s1v * x14ni + s2v * x23ni
+            let b23ra: simd<f64, 4> = x0r + c2v * x14pr + c1v * x23pr
+            let b23rb: simd<f64, 4> = s2v * x14ni - s1v * x23ni
+
+            let b14ia: simd<f64, 4> = x0i + c1v * x14pi + c2v * x23pi
+            let b14ib: simd<f64, 4> = s1v * x14nr + s2v * x23nr
+            let b23ia: simd<f64, 4> = x0i + c2v * x14pi + c1v * x23pi
+            let b23ib: simd<f64, 4> = s2v * x14nr - s1v * x23nr
+
+            store4_c64(mut data, c1 + j, b14ra - b14rb, b14ia + b14ib)
+            store4_c64(mut data, c2 + j, b23ra - b23rb, b23ia + b23ib)
+            store4_c64(mut data, c3 + j, b23ra + b23rb, b23ia - b23ib)
+            store4_c64(mut data, c4 + j, b14ra + b14rb, b14ia - b14ib)
+
+            j += 4u64
+            tw += 16u64
+        }
+        let tmp: [Complex64; 5] = [Complex64.zero(); 5]
+        while j < cols {
+            tmp[0u64] = data[c0 + j]
+            tmp[1u64] = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            tmp[2u64] = data[c2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+            tmp[3u64] = data[c3 + j].mul(Complex64 { re: tw_re[tw + 2u64], im: tw_im[tw + 2u64] })
+            tmp[4u64] = data[c4 + j].mul(Complex64 { re: tw_re[tw + 3u64], im: tw_im[tw + 3u64] })
+            butterfly5_64(mut tmp, 0u64, dir)
+            data[c0 + j] = tmp[0u64]
+            data[c1 + j] = tmp[1u64]
+            data[c2 + j] = tmp[2u64]
+            data[c3 + j] = tmp[3u64]
+            data[c4 + j] = tmp[4u64]
+            j += 1u64
+            tw += 4u64
+        }
+        chunk += stride
+    }
+}
+
+/// Radix-6 cross-FFT stage in-place on `data[base..base+len]`.
+priv fn stage_radix6_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let stride: u64 = cols * 6u64
+    let half_v: simd<f64, 4> = std.simd.f64x4.splat(0.5f64)
+    let s3_v: simd<f64, 4> = std.simd.f64x4.splat(dir_sign64(dir) * BF64_SQRT3_2)
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let c2: u64 = c1 + cols
+        let c3: u64 = c2 + cols
+        let c4: u64 = c3 + cols
+        let c5: u64 = c4 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+            let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c3 + j)
+            let (a4r, a4i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c4 + j)
+            let (a5r, a5i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c5 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+            let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+            let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+            let w4r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 12u64)
+            let w4i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 12u64)
+            let w5r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 16u64)
+            let w5i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 16u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+            let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+            let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+            let x4r: simd<f64, 4> = a4r * w4r - a4i * w4i
+            let x4i: simd<f64, 4> = a4r * w4i + a4i * w4r
+            let x5r: simd<f64, 4> = a5r * w5r - a5i * w5i
+            let x5i: simd<f64, 4> = a5r * w5i + a5i * w5r
+
+            // Good-Thomas 2x3 in SIMD registers: bf3(x0, x2, x4) and bf3(x3, x5, x1)
+            let ap_r: simd<f64, 4> = x2r + x4r
+            let ap_i: simd<f64, 4> = x2i + x4i
+            let an_r: simd<f64, 4> = x2r - x4r
+            let an_i: simd<f64, 4> = x2i - x4i
+            let a0_r: simd<f64, 4> = x0r + ap_r
+            let a0_i: simd<f64, 4> = x0i + ap_i
+            let ata_r: simd<f64, 4> = x0r - half_v * ap_r
+            let ata_i: simd<f64, 4> = x0i - half_v * ap_i
+            let atb_r: simd<f64, 4> = -(s3_v * an_i)
+            let atb_i: simd<f64, 4> = s3_v * an_r
+            let a1_r: simd<f64, 4> = ata_r + atb_r
+            let a1_i: simd<f64, 4> = ata_i + atb_i
+            let a2_r: simd<f64, 4> = ata_r - atb_r
+            let a2_i: simd<f64, 4> = ata_i - atb_i
+
+            let bp_r: simd<f64, 4> = x5r + x1r
+            let bp_i: simd<f64, 4> = x5i + x1i
+            let bn_r: simd<f64, 4> = x5r - x1r
+            let bn_i: simd<f64, 4> = x5i - x1i
+            let b0_r: simd<f64, 4> = x3r + bp_r
+            let b0_i: simd<f64, 4> = x3i + bp_i
+            let bta_r: simd<f64, 4> = x3r - half_v * bp_r
+            let bta_i: simd<f64, 4> = x3i - half_v * bp_i
+            let btb_r: simd<f64, 4> = -(s3_v * bn_i)
+            let btb_i: simd<f64, 4> = s3_v * bn_r
+            let b1_r: simd<f64, 4> = bta_r + btb_r
+            let b1_i: simd<f64, 4> = bta_i + btb_i
+            let b2_r: simd<f64, 4> = bta_r - btb_r
+            let b2_i: simd<f64, 4> = bta_i - btb_i
+
+            store4_c64(mut data, c0 + j, a0_r + b0_r, a0_i + b0_i)
+            store4_c64(mut data, c1 + j, a1_r - b1_r, a1_i - b1_i)
+            store4_c64(mut data, c2 + j, a2_r + b2_r, a2_i + b2_i)
+            store4_c64(mut data, c3 + j, a0_r - b0_r, a0_i - b0_i)
+            store4_c64(mut data, c4 + j, a1_r + b1_r, a1_i + b1_i)
+            store4_c64(mut data, c5 + j, a2_r - b2_r, a2_i - b2_i)
+
+            j += 4u64
+            tw += 20u64
+        }
+        let tmp: [Complex64; 6] = [Complex64.zero(); 6]
+        while j < cols {
+            tmp[0u64] = data[c0 + j]
+            tmp[1u64] = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            tmp[2u64] = data[c2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+            tmp[3u64] = data[c3 + j].mul(Complex64 { re: tw_re[tw + 2u64], im: tw_im[tw + 2u64] })
+            tmp[4u64] = data[c4 + j].mul(Complex64 { re: tw_re[tw + 3u64], im: tw_im[tw + 3u64] })
+            tmp[5u64] = data[c5 + j].mul(Complex64 { re: tw_re[tw + 4u64], im: tw_im[tw + 4u64] })
+            butterfly6_64(mut tmp, 0u64, dir)
+            data[c0 + j] = tmp[0u64]
+            data[c1 + j] = tmp[1u64]
+            data[c2 + j] = tmp[2u64]
+            data[c3 + j] = tmp[3u64]
+            data[c4 + j] = tmp[4u64]
+            data[c5 + j] = tmp[5u64]
+            j += 1u64
+            tw += 5u64
+        }
+        chunk += stride
+    }
+}
+
+/// Radix-7 cross-FFT stage in-place on `data[base..base+len]`.
+priv fn stage_radix7_inplace64(
+    mut data: [Complex64],
+    base: u64,
+    len: u64,
+    cols: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    tw_base: u64,
+    dir: FftDirection,
+) {
+    let stride: u64 = cols * 7u64
+    let sign: f64 = dir_sign64(dir)
+    let c1v: simd<f64, 4> = std.simd.f64x4.splat(BF64_C7_1)
+    let c2v: simd<f64, 4> = std.simd.f64x4.splat(BF64_C7_2)
+    let c3v: simd<f64, 4> = std.simd.f64x4.splat(BF64_C7_3)
+    let s1v: simd<f64, 4> = std.simd.f64x4.splat(sign * BF64_S7_1)
+    let s2v: simd<f64, 4> = std.simd.f64x4.splat(sign * BF64_S7_2)
+    let s3v: simd<f64, 4> = std.simd.f64x4.splat(sign * BF64_S7_3)
+    let chunk: u64 = 0u64
+    while chunk < len {
+        let c0: u64 = base + chunk
+        let c1: u64 = c0 + cols
+        let c2: u64 = c1 + cols
+        let c3: u64 = c2 + cols
+        let c4: u64 = c3 + cols
+        let c5: u64 = c4 + cols
+        let c6: u64 = c5 + cols
+        let tw: u64 = tw_base
+        let j: u64 = 0u64
+        while j + 4u64 <= cols {
+            let (x0r, x0i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c0 + j)
+            let (a1r, a1i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c1 + j)
+            let (a2r, a2i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c2 + j)
+            let (a3r, a3i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c3 + j)
+            let (a4r, a4i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c4 + j)
+            let (a5r, a5i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c5 + j)
+            let (a6r, a6i): (simd<f64, 4>, simd<f64, 4>) = load4_c64(data, c6 + j)
+
+            let w1r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw)
+            let w1i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw)
+            let w2r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 4u64)
+            let w2i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 4u64)
+            let w3r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 8u64)
+            let w3i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 8u64)
+            let w4r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 12u64)
+            let w4i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 12u64)
+            let w5r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 16u64)
+            let w5i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 16u64)
+            let w6r: simd<f64, 4> = std.simd.f64x4.load_slice(tw_re, tw + 20u64)
+            let w6i: simd<f64, 4> = std.simd.f64x4.load_slice(tw_im, tw + 20u64)
+
+            let x1r: simd<f64, 4> = a1r * w1r - a1i * w1i
+            let x1i: simd<f64, 4> = a1r * w1i + a1i * w1r
+            let x2r: simd<f64, 4> = a2r * w2r - a2i * w2i
+            let x2i: simd<f64, 4> = a2r * w2i + a2i * w2r
+            let x3r: simd<f64, 4> = a3r * w3r - a3i * w3i
+            let x3i: simd<f64, 4> = a3r * w3i + a3i * w3r
+            let x4r: simd<f64, 4> = a4r * w4r - a4i * w4i
+            let x4i: simd<f64, 4> = a4r * w4i + a4i * w4r
+            let x5r: simd<f64, 4> = a5r * w5r - a5i * w5i
+            let x5i: simd<f64, 4> = a5r * w5i + a5i * w5r
+            let x6r: simd<f64, 4> = a6r * w6r - a6i * w6i
+            let x6i: simd<f64, 4> = a6r * w6i + a6i * w6r
+
+            let x16pr: simd<f64, 4> = x1r + x6r
+            let x16pi: simd<f64, 4> = x1i + x6i
+            let x16nr: simd<f64, 4> = x1r - x6r
+            let x16ni: simd<f64, 4> = x1i - x6i
+            let x25pr: simd<f64, 4> = x2r + x5r
+            let x25pi: simd<f64, 4> = x2i + x5i
+            let x25nr: simd<f64, 4> = x2r - x5r
+            let x25ni: simd<f64, 4> = x2i - x5i
+            let x34pr: simd<f64, 4> = x3r + x4r
+            let x34pi: simd<f64, 4> = x3i + x4i
+            let x34nr: simd<f64, 4> = x3r - x4r
+            let x34ni: simd<f64, 4> = x3i - x4i
+
+            store4_c64(mut data, c0 + j, x0r + x16pr + x25pr + x34pr, x0i + x16pi + x25pi + x34pi)
+
+            let r16a: simd<f64, 4> = x0r + c1v * x16pr + c2v * x25pr + c3v * x34pr
+            let r16b: simd<f64, 4> = s1v * x16ni + s2v * x25ni + s3v * x34ni
+            let r25a: simd<f64, 4> = x0r + c1v * x34pr + c2v * x16pr + c3v * x25pr
+            let r25b: simd<f64, 4> = -(s1v * x34ni) + s2v * x16ni - s3v * x25ni
+            let r34a: simd<f64, 4> = x0r + c1v * x25pr + c2v * x34pr + c3v * x16pr
+            let r34b: simd<f64, 4> = -(s1v * x25ni) + s2v * x34ni + s3v * x16ni
+
+            let i16a: simd<f64, 4> = x0i + c1v * x16pi + c2v * x25pi + c3v * x34pi
+            let i16b: simd<f64, 4> = s1v * x16nr + s2v * x25nr + s3v * x34nr
+            let i25a: simd<f64, 4> = x0i + c1v * x34pi + c2v * x16pi + c3v * x25pi
+            let i25b: simd<f64, 4> = -(s1v * x34nr) + s2v * x16nr - s3v * x25nr
+            let i34a: simd<f64, 4> = x0i + c1v * x25pi + c2v * x34pi + c3v * x16pi
+            let i34b: simd<f64, 4> = s1v * x25nr - s2v * x34nr - s3v * x16nr
+
+            store4_c64(mut data, c1 + j, r16a - r16b, i16a + i16b)
+            store4_c64(mut data, c2 + j, r25a - r25b, i25a + i25b)
+            store4_c64(mut data, c3 + j, r34a - r34b, i34a - i34b)
+            store4_c64(mut data, c4 + j, r34a + r34b, i34a + i34b)
+            store4_c64(mut data, c5 + j, r25a + r25b, i25a - i25b)
+            store4_c64(mut data, c6 + j, r16a + r16b, i16a - i16b)
+
+            j += 4u64
+            tw += 24u64
+        }
+        let tmp: [Complex64; 7] = [Complex64.zero(); 7]
+        while j < cols {
+            tmp[0u64] = data[c0 + j]
+            tmp[1u64] = data[c1 + j].mul(Complex64 { re: tw_re[tw], im: tw_im[tw] })
+            tmp[2u64] = data[c2 + j].mul(Complex64 { re: tw_re[tw + 1u64], im: tw_im[tw + 1u64] })
+            tmp[3u64] = data[c3 + j].mul(Complex64 { re: tw_re[tw + 2u64], im: tw_im[tw + 2u64] })
+            tmp[4u64] = data[c4 + j].mul(Complex64 { re: tw_re[tw + 3u64], im: tw_im[tw + 3u64] })
+            tmp[5u64] = data[c5 + j].mul(Complex64 { re: tw_re[tw + 4u64], im: tw_im[tw + 4u64] })
+            tmp[6u64] = data[c6 + j].mul(Complex64 { re: tw_re[tw + 5u64], im: tw_im[tw + 5u64] })
+            butterfly7_64(mut tmp, 0u64, dir)
+            data[c0 + j] = tmp[0u64]
+            data[c1 + j] = tmp[1u64]
+            data[c2 + j] = tmp[2u64]
+            data[c3 + j] = tmp[3u64]
+            data[c4 + j] = tmp[4u64]
+            data[c5 + j] = tmp[5u64]
+            data[c6 + j] = tmp[6u64]
+            j += 1u64
+            tw += 6u64
+        }
+        chunk += stride
+    }
+}
+
+/// Helper copying `len` `Complex64` elements between disjoint slices/ranges.
+@inline
+priv fn copy_c64(src: [Complex64], src_off: u64, mut dst: [Complex64], dst_off: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+/// Permuted transpose `src` (`width x base_len`) -> `dst` (`base_len x width` permuted by `perm`)
+/// followed by in-place `base_len` butterflies on `dst`.
+priv fn transpose_and_base64(
+    src: [Complex64],
+    src_off: u64,
+    mut dst: [Complex64],
+    dst_off: u64,
+    base_len: u64,
+    width: u64,
+    perm: [u64],
+    dir: FftDirection,
+) {
+    // 4-column unrolled transpose for sequential L1 cache-line reads from `src`
+    let col: u64 = 0u64
+    while col + 4u64 <= width {
+        let d0: u64 = dst_off + perm[col] * base_len
+        let d1: u64 = dst_off + perm[col + 1u64] * base_len
+        let d2: u64 = dst_off + perm[col + 2u64] * base_len
+        let d3: u64 = dst_off + perm[col + 3u64] * base_len
+        let s_row: u64 = src_off + col
+        let y: u64 = 0u64
+        while y < base_len {
+            dst[d0 + y] = src[s_row]
+            dst[d1 + y] = src[s_row + 1u64]
+            dst[d2 + y] = src[s_row + 2u64]
+            dst[d3 + y] = src[s_row + 3u64]
+            s_row += width
+            y += 1u64
+        }
+        col += 4u64
+    }
+    while col < width {
+        let d0: u64 = dst_off + perm[col] * base_len
+        let s_row: u64 = src_off + col
+        let y: u64 = 0u64
+        while y < base_len {
+            dst[d0 + y] = src[s_row]
+            s_row += width
+            y += 1u64
+        }
+        col += 1u64
+    }
+    let total: u64 = width * base_len
+    let off: u64 = 0u64
+    while off < total {
+        run_small_butterfly64(mut dst, dst_off + off, base_len, dir)
+        off += base_len
+    }
+}
+
+/// Same as `transpose_and_base64`, operating inside a single `work` buffer at disjoint offsets.
+priv fn transpose_and_base_in_buf64(
+    mut work: [Complex64],
+    src_off: u64,
+    dst_off: u64,
+    base_len: u64,
+    width: u64,
+    perm: [u64],
+    dir: FftDirection,
+) {
+    let col: u64 = 0u64
+    while col + 4u64 <= width {
+        let d0: u64 = dst_off + perm[col] * base_len
+        let d1: u64 = dst_off + perm[col + 1u64] * base_len
+        let d2: u64 = dst_off + perm[col + 2u64] * base_len
+        let d3: u64 = dst_off + perm[col + 3u64] * base_len
+        let s_row: u64 = src_off + col
+        let y: u64 = 0u64
+        while y < base_len {
+            let v0: Complex64 = work[s_row]
+            let v1: Complex64 = work[s_row + 1u64]
+            let v2: Complex64 = work[s_row + 2u64]
+            let v3: Complex64 = work[s_row + 3u64]
+            work[d0 + y] = v0
+            work[d1 + y] = v1
+            work[d2 + y] = v2
+            work[d3 + y] = v3
+            s_row += width
+            y += 1u64
+        }
+        col += 4u64
+    }
+    while col < width {
+        let d0: u64 = dst_off + perm[col] * base_len
+        let s_row: u64 = src_off + col
+        let y: u64 = 0u64
+        while y < base_len {
+            work[d0 + y] = work[s_row]
+            s_row += width
+            y += 1u64
+        }
+        col += 1u64
+    }
+    let total: u64 = width * base_len
+    let off: u64 = 0u64
+    while off < total {
+        run_small_butterfly64(mut work, dst_off + off, base_len, dir)
+        off += base_len
+    }
+}
+
+/// Out-of-place matrix transpose `width x height` -> `height x width`.
+priv fn transpose_rect64(
+    src: [Complex64],
+    src_off: u64,
+    mut dst: [Complex64],
+    dst_off: u64,
+    width: u64,
+    height: u64,
+) {
+    let x: u64 = 0u64
+    while x < width {
+        let y: u64 = 0u64
+        let out_base: u64 = dst_off + x * height
+        let in_idx: u64 = src_off + x
+        while y < height {
+            dst[out_base + y] = src[in_idx]
+            in_idx += width
+            y += 1u64
+        }
+        x += 1u64
+    }
+}
+
+/// Matrix transpose inside a single `work` buffer between disjoint ranges `src_off` and `dst_off`.
+priv fn transpose_rect_in_buf64(
+    mut work: [Complex64],
+    src_off: u64,
+    dst_off: u64,
+    width: u64,
+    height: u64,
+) {
+    let x: u64 = 0u64
+    while x < width {
+        let y: u64 = 0u64
+        let out_base: u64 = dst_off + x * height
+        let in_idx: u64 = src_off + x
+        while y < height {
+            work[out_base + y] = work[in_idx]
+            in_idx += width
+            y += 1u64
+        }
+        x += 1u64
+    }
+}
+
+/// Runs all `RadixN` stages in-place on `data[base..base+plan.len]`.
+priv fn run_radixn_stages_inplace64(
+    plan: FftPlan,
+    mut data: [Complex64],
+    base: u64,
+) {
+    let cols: u64 = plan.base_len
+    let tw_off: u64 = 0u64
+    let si: u64 = 0u64
+    let n_stages: u64 = plan.factors.len()
+    while si < n_stages {
+        let r: u64 = plan.factors[si].to_u64()
+        if r == 4u64 {
+            stage_radix4_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        } else if r == 2u64 {
+            stage_radix2_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off)
+        } else if r == 3u64 {
+            stage_radix3_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        } else if r == 5u64 {
+            stage_radix5_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        } else if r == 6u64 {
+            stage_radix6_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        } else {
+            stage_radix7_inplace64(mut data, base, plan.len, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        }
+        tw_off += cols * (r - 1u64)
+        cols = cols * r
+        si += 1u64
+    }
+}
+
+/// SIMD 4-wide element-wise `(a * b).conj()` on `work[off..off+n]`.
+priv fn mul_conj_inplace64(mut work: [Complex64], off: u64, b_re: [f64], b_im: [f64], n: u64) {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (ar, ai): (simd<f64, 4>, simd<f64, 4>) = load4_c64(work, off + i)
+        let br: simd<f64, 4> = std.simd.f64x4.load_slice(b_re, i)
+        let bi: simd<f64, 4> = std.simd.f64x4.load_slice(b_im, i)
+        let rr: simd<f64, 4> = ar * br - ai * bi
+        let ri: simd<f64, 4> = -(ar * bi + ai * br)
+        store4_c64(mut work, off + i, rr, ri)
+        i += 4u64
+    }
+    while i < n {
+        let a: Complex64 = work[off + i]
+        let br: f64 = b_re[i]
+        let bi: f64 = b_im[i]
+        work[off + i] = Complex64 { re: a.re * br - a.im * bi, im: -(a.re * bi + a.im * br) }
+        i += 1u64
+    }
+}
+
+/// SIMD 4-wide element-wise `a * b` on `work[off..off+n]`.
+priv fn mul_twiddles_inplace64(mut work: [Complex64], off: u64, b_re: [f64], b_im: [f64], n: u64) {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let (ar, ai): (simd<f64, 4>, simd<f64, 4>) = load4_c64(work, off + i)
+        let br: simd<f64, 4> = std.simd.f64x4.load_slice(b_re, i)
+        let bi: simd<f64, 4> = std.simd.f64x4.load_slice(b_im, i)
+        store4_c64(mut work, off + i, ar * br - ai * bi, ar * bi + ai * br)
+        i += 4u64
+    }
+    while i < n {
+        let a: Complex64 = work[off + i]
+        let br: f64 = b_re[i]
+        let bi: f64 = b_im[i]
+        work[off + i] = Complex64 { re: a.re * br - a.im * bi, im: a.re * bi + a.im * br }
+        i += 1u64
+    }
+}
+
+/// Direct O(N^2) DFT reading `src[src_off..+n]` and writing `dst[dst_off..+n]`.
+priv fn run_dft_oop64(
+    src: [Complex64],
+    src_off: u64,
+    mut dst: [Complex64],
+    dst_off: u64,
+    tw_re: [f64],
+    tw_im: [f64],
+    n: u64,
+) {
+    let k: u64 = 0u64
+    while k < n {
+        let acc_re: f64 = 0.0f64
+        let acc_im: f64 = 0.0f64
+        let tw_idx: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            let x: Complex64 = src[src_off + j]
+            let wr: f64 = tw_re[tw_idx]
+            let wi: f64 = tw_im[tw_idx]
+            acc_re += x.re * wr - x.im * wi
+            acc_im += x.re * wi + x.im * wr
+            tw_idx += k
+            if tw_idx >= n {
+                tw_idx -= n
+            }
+            j += 1u64
+        }
+        dst[dst_off + k] = Complex64 { re: acc_re, im: acc_im }
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unified Single-Buffer Recursive Execution (Zero Borrow Conflicts)
+// ---------------------------------------------------------------------------
+
+/// Executes `count` consecutive chunks of `plan.len` starting at `work[buf_off..]`
+/// in-place, using `work[scr_off..]` as disjoint scratch space.
+priv fn exec_inplace_in_buf64(
+    plan: FftPlan,
+    mut work: [Complex64],
+    buf_off: u64,
+    count: u64,
+    scr_off: u64,
+) {
+    let n: u64 = plan.len
+    if n <= 1u64 || count == 0u64 {
+        return
+    }
+    let ci: u64 = 0u64
+    let cur: u64 = buf_off
+    match plan.algo {
+        .Empty | .Butterfly1 => return,
+        .Butterfly2 => {
+            while ci < count {
+                butterfly2_64(mut work, cur)
+                cur += 2u64
+                ci += 1u64
+            }
+        }
+        .Butterfly3 => {
+            while ci < count {
+                butterfly3_64(mut work, cur, plan.direction)
+                cur += 3u64
+                ci += 1u64
+            }
+        }
+        .Butterfly4 => {
+            while ci < count {
+                butterfly4_64(mut work, cur, plan.direction)
+                cur += 4u64
+                ci += 1u64
+            }
+        }
+        .Butterfly5 => {
+            while ci < count {
+                butterfly5_64(mut work, cur, plan.direction)
+                cur += 5u64
+                ci += 1u64
+            }
+        }
+        .Butterfly6 => {
+            while ci < count {
+                butterfly6_64(mut work, cur, plan.direction)
+                cur += 6u64
+                ci += 1u64
+            }
+        }
+        .Butterfly7 => {
+            while ci < count {
+                butterfly7_64(mut work, cur, plan.direction)
+                cur += 7u64
+                ci += 1u64
+            }
+        }
+        .Butterfly8 => {
+            while ci < count {
+                butterfly8_64(mut work, cur, plan.direction)
+                cur += 8u64
+                ci += 1u64
+            }
+        }
+        .Butterfly9 => {
+            while ci < count {
+                butterfly9_64(mut work, cur, plan.direction)
+                cur += 9u64
+                ci += 1u64
+            }
+        }
+        .Butterfly12 => {
+            while ci < count {
+                butterfly12_64(mut work, cur, plan.direction)
+                cur += 12u64
+                ci += 1u64
+            }
+        }
+        .Butterfly16 => {
+            while ci < count {
+                butterfly16_64(mut work, cur, plan.direction)
+                cur += 16u64
+                ci += 1u64
+            }
+        }
+        .Butterfly24 => {
+            while ci < count {
+                butterfly24_64(mut work, cur, plan.direction)
+                cur += 24u64
+                ci += 1u64
+            }
+        }
+        .Butterfly32 => {
+            while ci < count {
+                butterfly32_64(mut work, cur, plan.direction)
+                cur += 32u64
+                ci += 1u64
+            }
+        }
+        .Dft => {
+            while ci < count {
+                let k: u64 = 0u64
+                while k < n {
+                    let acc_re: f64 = 0.0f64
+                    let acc_im: f64 = 0.0f64
+                    let tw_idx: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < n {
+                        let x: Complex64 = work[cur + j]
+                        let wr: f64 = plan.tw_re[tw_idx]
+                        let wi: f64 = plan.tw_im[tw_idx]
+                        acc_re += x.re * wr - x.im * wi
+                        acc_im += x.re * wi + x.im * wr
+                        tw_idx += k
+                        if tw_idx >= n {
+                            tw_idx -= n
+                        }
+                        j += 1u64
+                    }
+                    work[scr_off + k] = Complex64 { re: acc_re, im: acc_im }
+                    k += 1u64
+                }
+                let t: u64 = 0u64
+                while t < n {
+                    work[cur + t] = work[scr_off + t]
+                    t += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .Radix4 => {
+            while ci < count {
+                transpose_and_base_in_buf64(mut work, cur, scr_off, plan.base_len, plan.width, plan.perm, plan.direction)
+                let cols: u64 = plan.base_len
+                let tw_off: u64 = 0u64
+                while cols < n {
+                    stage_radix4_inplace64(mut work, scr_off, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    tw_off += cols * 3u64
+                    cols = cols * 4u64
+                }
+                let t: u64 = 0u64
+                while t < n {
+                    work[cur + t] = work[scr_off + t]
+                    t += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .RadixN => {
+            while ci < count {
+                transpose_and_base_in_buf64(mut work, cur, scr_off, plan.base_len, plan.width, plan.perm, plan.direction)
+                run_radixn_stages_inplace64(plan, mut work, scr_off)
+                let t: u64 = 0u64
+                while t < n {
+                    work[cur + t] = work[scr_off + t]
+                    t += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .GoodThomas => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            let sub_scr: u64 = scr_off + n
+            while ci < count {
+                // Reorder input into work[scr_off..scr_off+n]
+                let i: u64 = 0u64
+                while i < n {
+                    work[scr_off + i] = work[cur + plan.perm[i]]
+                    i += 1u64
+                }
+                // `h` FFTs of size `w`
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, scr_off, h, sub_scr)
+                // Transpose w x h -> cur
+                transpose_rect_in_buf64(mut work, scr_off, cur, w, h)
+                // `w` FFTs of size `h`
+                exec_inplace_in_buf64(plan.sub_plans[1u64], mut work, cur, w, sub_scr)
+                // Copy into scratch then scatter via output_map -> cur
+                let t: u64 = 0u64
+                while t < n {
+                    work[scr_off + t] = work[cur + t]
+                    t += 1u64
+                }
+                let j: u64 = 0u64
+                while j < n {
+                    work[cur + plan.perm[n + j]] = work[scr_off + j]
+                    j += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .MixedRadix => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            let sub_scr: u64 = scr_off + n
+            while ci < count {
+                // Step 1: transpose w x h (cur -> scr_off)
+                transpose_rect_in_buf64(mut work, cur, scr_off, w, h)
+                // Step 2: w FFTs of size h on scr_off
+                exec_inplace_in_buf64(plan.sub_plans[1u64], mut work, scr_off, w, sub_scr)
+                // Step 3: apply twiddles
+                mul_twiddles_inplace64(mut work, scr_off, plan.tw_re, plan.tw_im, n)
+                // Step 4: transpose h x w (scr_off -> cur)
+                transpose_rect_in_buf64(mut work, scr_off, cur, h, w)
+                // Step 5: h FFTs of size w on cur
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, cur, h, sub_scr)
+                // Step 6: transpose w x h (cur -> scr_off) then copy back
+                transpose_rect_in_buf64(mut work, cur, scr_off, w, h)
+                let t: u64 = 0u64
+                while t < n {
+                    work[cur + t] = work[scr_off + t]
+                    t += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .Rader => {
+            let m: u64 = plan.base_len
+            let inner_scr: u64 = scr_off + m
+            while ci < count {
+                let x0: Complex64 = work[cur]
+                let k: u64 = 0u64
+                while k < m {
+                    work[scr_off + k] = work[cur + plan.perm[k]]
+                    k += 1u64
+                }
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, scr_off, 1u64, inner_scr)
+                work[cur] = x0.add(work[scr_off])
+                mul_conj_inplace64(mut work, scr_off, plan.tw_re, plan.tw_im, m)
+                work[scr_off] = work[scr_off].add(x0.conj())
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, scr_off, 1u64, inner_scr)
+                let j: u64 = 0u64
+                while j < m {
+                    work[cur + plan.perm[m + j]] = work[scr_off + j].conj()
+                    j += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+        .Bluestein => {
+            let m: u64 = plan.base_len
+            let inner_scr: u64 = scr_off + m
+            while ci < count {
+                let i: u64 = 0u64
+                while i < n {
+                    let x: Complex64 = work[cur + i]
+                    let wr: f64 = plan.tw_re[i]
+                    let wi: f64 = plan.tw_im[i]
+                    work[scr_off + i] = Complex64 { re: x.re * wr - x.im * wi, im: x.re * wi + x.im * wr }
+                    i += 1u64
+                }
+                let z: u64 = n
+                while z < m {
+                    work[scr_off + z] = Complex64.zero()
+                    z += 1u64
+                }
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, scr_off, 1u64, inner_scr)
+                mul_conj_inplace64(mut work, scr_off, plan.extra_re, plan.extra_im, m)
+                exec_inplace_in_buf64(plan.sub_plans[0u64], mut work, scr_off, 1u64, inner_scr)
+                let j: u64 = 0u64
+                while j < n {
+                    let v: Complex64 = work[scr_off + j].conj()
+                    let wr: f64 = plan.tw_re[j]
+                    let wi: f64 = plan.tw_im[j]
+                    work[cur + j] = Complex64 { re: v.re * wr - v.im * wi, im: v.re * wi + v.im * wr }
+                    j += 1u64
+                }
+                cur += n
+                ci += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Top-Level Fast Split-Buffer Execution & Public Processing Methods
+// ---------------------------------------------------------------------------
+
+/// Processes a single chunk of length `plan.len` in-place on `buf[off..off+plan.len]`
+/// using `scratch[0..plan.inplace_scratch_len]` (zero heap allocations).
+priv fn exec_chunk_inplace64(
+    plan: FftPlan,
+    mut buf: [Complex64],
+    off: u64,
+    mut scratch: [Complex64],
+) {
+    let n: u64 = plan.len
+    match plan.algo {
+        .Empty | .Butterfly1 => return,
+        .Butterfly2 => butterfly2_64(mut buf, off),
+        .Butterfly3 => butterfly3_64(mut buf, off, plan.direction),
+        .Butterfly4 => butterfly4_64(mut buf, off, plan.direction),
+        .Butterfly5 => butterfly5_64(mut buf, off, plan.direction),
+        .Butterfly6 => butterfly6_64(mut buf, off, plan.direction),
+        .Butterfly7 => butterfly7_64(mut buf, off, plan.direction),
+        .Butterfly8 => butterfly8_64(mut buf, off, plan.direction),
+        .Butterfly9 => butterfly9_64(mut buf, off, plan.direction),
+        .Butterfly12 => butterfly12_64(mut buf, off, plan.direction),
+        .Butterfly16 => butterfly16_64(mut buf, off, plan.direction),
+        .Butterfly24 => butterfly24_64(mut buf, off, plan.direction),
+        .Butterfly32 => butterfly32_64(mut buf, off, plan.direction),
+        .Dft => {
+            run_dft_oop64(buf, off, mut scratch, 0u64, plan.tw_re, plan.tw_im, n)
+            copy_c64(scratch, 0u64, mut buf, off, n)
+        }
+        .Radix4 => {
+            // Fused transpose + base butterfly (`buf -> scratch`), k-1 stages on `scratch`,
+            // final Radix-4 stage writing directly `scratch -> buf` (ZERO final memcpy!).
+            transpose_and_base64(buf, off, mut scratch, 0u64, plan.base_len, plan.width, plan.perm, plan.direction)
+            let cols: u64 = plan.base_len
+            let tw_off: u64 = 0u64
+            let final_cols: u64 = n >> 2u64
+            while cols < final_cols {
+                stage_radix4_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                tw_off += cols * 3u64
+                cols = cols * 4u64
+            }
+            stage_radix4_copy64(scratch, 0u64, mut buf, off, final_cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+        }
+        .RadixN => {
+            transpose_and_base64(buf, off, mut scratch, 0u64, plan.base_len, plan.width, plan.perm, plan.direction)
+            let n_stages: u64 = plan.factors.len()
+            let last_r: u64 = plan.factors[n_stages - 1u64].to_u64()
+            if last_r == 4u64 {
+                let cols: u64 = plan.base_len
+                let tw_off: u64 = 0u64
+                let si: u64 = 0u64
+                while si + 1u64 < n_stages {
+                    let r: u64 = plan.factors[si].to_u64()
+                    if r == 4u64 {
+                        stage_radix4_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    } else if r == 2u64 {
+                        stage_radix2_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off)
+                    } else if r == 3u64 {
+                        stage_radix3_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    } else if r == 5u64 {
+                        stage_radix5_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    } else if r == 6u64 {
+                        stage_radix6_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    } else {
+                        stage_radix7_inplace64(mut scratch, 0u64, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                    }
+                    tw_off += cols * (r - 1u64)
+                    cols = cols * r
+                    si += 1u64
+                }
+                stage_radix4_copy64(scratch, 0u64, mut buf, off, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+            } else {
+                run_radixn_stages_inplace64(plan, mut scratch, 0u64)
+                copy_c64(scratch, 0u64, mut buf, off, n)
+            }
+        }
+        .GoodThomas => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            let i: u64 = 0u64
+            while i < n {
+                scratch[i] = buf[off + plan.perm[i]]
+                i += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, h, n)
+            transpose_rect64(scratch, 0u64, mut buf, off, w, h)
+            let c: u64 = 0u64
+            while c < w {
+                exec_chunk_inplace64(plan.sub_plans[1u64], mut buf, off + c * h, mut scratch)
+                c += 1u64
+            }
+            copy_c64(buf, off, mut scratch, 0u64, n)
+            let j: u64 = 0u64
+            while j < n {
+                buf[off + plan.perm[n + j]] = scratch[j]
+                j += 1u64
+            }
+        }
+        .MixedRadix => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            transpose_rect64(buf, off, mut scratch, 0u64, w, h)
+            exec_inplace_in_buf64(plan.sub_plans[1u64], mut scratch, 0u64, w, n)
+            mul_twiddles_inplace64(mut scratch, 0u64, plan.tw_re, plan.tw_im, n)
+            transpose_rect64(scratch, 0u64, mut buf, off, h, w)
+            let c: u64 = 0u64
+            while c < h {
+                exec_chunk_inplace64(plan.sub_plans[0u64], mut buf, off + c * w, mut scratch)
+                c += 1u64
+            }
+            transpose_rect64(buf, off, mut scratch, 0u64, w, h)
+            copy_c64(scratch, 0u64, mut buf, off, n)
+        }
+        .Rader => {
+            let m: u64 = plan.base_len
+            let x0: Complex64 = buf[off]
+            let k: u64 = 0u64
+            while k < m {
+                scratch[k] = buf[off + plan.perm[k]]
+                k += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            buf[off] = x0.add(scratch[0u64])
+            mul_conj_inplace64(mut scratch, 0u64, plan.tw_re, plan.tw_im, m)
+            scratch[0u64] = scratch[0u64].add(x0.conj())
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            let j: u64 = 0u64
+            while j < m {
+                buf[off + plan.perm[m + j]] = scratch[j].conj()
+                j += 1u64
+            }
+        }
+        .Bluestein => {
+            let m: u64 = plan.base_len
+            let i: u64 = 0u64
+            while i < n {
+                let x: Complex64 = buf[off + i]
+                let wr: f64 = plan.tw_re[i]
+                let wi: f64 = plan.tw_im[i]
+                scratch[i] = Complex64 { re: x.re * wr - x.im * wi, im: x.re * wi + x.im * wr }
+                i += 1u64
+            }
+            let z: u64 = n
+            while z < m {
+                scratch[z] = Complex64.zero()
+                z += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            mul_conj_inplace64(mut scratch, 0u64, plan.extra_re, plan.extra_im, m)
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            let j: u64 = 0u64
+            while j < n {
+                let v: Complex64 = scratch[j].conj()
+                let wr: f64 = plan.tw_re[j]
+                let wi: f64 = plan.tw_im[j]
+                buf[off + j] = Complex64 { re: v.re * wr - v.im * wi, im: v.re * wi + v.im * wr }
+                j += 1u64
+            }
+        }
+    }
+}
+
+/// Processes a single chunk out-of-place without mutating `input[off..off+plan.len]`.
+priv fn exec_chunk_immut64(
+    plan: FftPlan,
+    input: [Complex64],
+    off: u64,
+    mut output: [Complex64],
+    mut scratch: [Complex64],
+) {
+    let n: u64 = plan.len
+    match plan.algo {
+        .Empty => return,
+        .Butterfly1 => {
+            output[off] = input[off]
+        }
+        .Butterfly2 | .Butterfly3 | .Butterfly4 | .Butterfly5 | .Butterfly6
+        | .Butterfly7 | .Butterfly8 | .Butterfly9 | .Butterfly12 | .Butterfly16
+        | .Butterfly24 | .Butterfly32 => {
+            copy_c64(input, off, mut output, off, n)
+            run_small_butterfly64(mut output, off, n, plan.direction)
+        }
+        .Dft => {
+            run_dft_oop64(input, off, mut output, off, plan.tw_re, plan.tw_im, n)
+        }
+        .Radix4 => {
+            transpose_and_base64(input, off, mut output, off, plan.base_len, plan.width, plan.perm, plan.direction)
+            let cols: u64 = plan.base_len
+            let tw_off: u64 = 0u64
+            while cols < n {
+                stage_radix4_inplace64(mut output, off, n, cols, plan.tw_re, plan.tw_im, tw_off, plan.direction)
+                tw_off += cols * 3u64
+                cols = cols * 4u64
+            }
+        }
+        .RadixN => {
+            transpose_and_base64(input, off, mut output, off, plan.base_len, plan.width, plan.perm, plan.direction)
+            run_radixn_stages_inplace64(plan, mut output, off)
+        }
+        .GoodThomas => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            let i: u64 = 0u64
+            while i < n {
+                scratch[i] = input[off + plan.perm[i]]
+                i += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, h, n)
+            transpose_rect64(scratch, 0u64, mut output, off, w, h)
+            let c: u64 = 0u64
+            while c < w {
+                exec_chunk_inplace64(plan.sub_plans[1u64], mut output, off + c * h, mut scratch)
+                c += 1u64
+            }
+            copy_c64(output, off, mut scratch, 0u64, n)
+            let j: u64 = 0u64
+            while j < n {
+                output[off + plan.perm[n + j]] = scratch[j]
+                j += 1u64
+            }
+        }
+        .MixedRadix => {
+            let w: u64 = plan.width
+            let h: u64 = plan.height
+            transpose_rect64(input, off, mut scratch, 0u64, w, h)
+            exec_inplace_in_buf64(plan.sub_plans[1u64], mut scratch, 0u64, w, n)
+            mul_twiddles_inplace64(mut scratch, 0u64, plan.tw_re, plan.tw_im, n)
+            transpose_rect64(scratch, 0u64, mut output, off, h, w)
+            let c: u64 = 0u64
+            while c < h {
+                exec_chunk_inplace64(plan.sub_plans[0u64], mut output, off + c * w, mut scratch)
+                c += 1u64
+            }
+            transpose_rect64(output, off, mut scratch, 0u64, w, h)
+            copy_c64(scratch, 0u64, mut output, off, n)
+        }
+        .Rader => {
+            let m: u64 = plan.base_len
+            let x0: Complex64 = input[off]
+            let k: u64 = 0u64
+            while k < m {
+                scratch[k] = input[off + plan.perm[k]]
+                k += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            output[off] = x0.add(scratch[0u64])
+            mul_conj_inplace64(mut scratch, 0u64, plan.tw_re, plan.tw_im, m)
+            scratch[0u64] = scratch[0u64].add(x0.conj())
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            let j: u64 = 0u64
+            while j < m {
+                output[off + plan.perm[m + j]] = scratch[j].conj()
+                j += 1u64
+            }
+        }
+        .Bluestein => {
+            let m: u64 = plan.base_len
+            let i: u64 = 0u64
+            while i < n {
+                let x: Complex64 = input[off + i]
+                let wr: f64 = plan.tw_re[i]
+                let wi: f64 = plan.tw_im[i]
+                scratch[i] = Complex64 { re: x.re * wr - x.im * wi, im: x.re * wi + x.im * wr }
+                i += 1u64
+            }
+            let z: u64 = n
+            while z < m {
+                scratch[z] = Complex64.zero()
+                z += 1u64
+            }
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            mul_conj_inplace64(mut scratch, 0u64, plan.extra_re, plan.extra_im, m)
+            exec_inplace_in_buf64(plan.sub_plans[0u64], mut scratch, 0u64, 1u64, m)
+            let j: u64 = 0u64
+            while j < n {
+                let v: Complex64 = scratch[j].conj()
+                let wr: f64 = plan.tw_re[j]
+                let wi: f64 = plan.tw_im[j]
+                output[off + j] = Complex64 { re: v.re * wr - v.im * wi, im: v.re * wi + v.im * wr }
+                j += 1u64
+            }
+        }
+    }
+}
+
+/// Computes the planned FFT in-place on each chunk of `plan.len()` elements in `buf`,
+/// using the caller-provided `scratch` buffer (ZERO heap allocations).
+///
+/// Traps if `buf.len()` is not a multiple of `plan.len()` (for `plan.len() > 0`) or
+/// `scratch.len() < plan.get_inplace_scratch_len()`.
+pub fn FftPlan.process_with_scratch(
+    plan: FftPlan,
+    mut buf: [Complex64],
+    mut scratch: [Complex64],
+) {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        return
+    }
+    let total: u64 = buf.len()
+    assert total % n == 0u64
+    assert scratch.len() >= plan.inplace_scratch_len
+    let off: u64 = 0u64
+    while off < total {
+        exec_chunk_inplace64(plan, mut buf, off, mut scratch)
+        off += n
+    }
+}
+
+/// Checked variant of `process_with_scratch` returning `FftError` instead of trapping.
+pub fn FftPlan.try_process_with_scratch(
+    plan: FftPlan,
+    mut buf: [Complex64],
+    mut scratch: [Complex64],
+) fails { FftError } {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        return
+    }
+    let total: u64 = buf.len()
+    if total % n != 0u64 {
+        fail .InvalidBufferLength
+    }
+    if scratch.len() < plan.inplace_scratch_len {
+        fail .ScratchTooSmall
+    }
+    let off: u64 = 0u64
+    while off < total {
+        exec_chunk_inplace64(plan, mut buf, off, mut scratch)
+        off += n
+    }
+}
+
+/// Computes a batch of FFTs in-place on `buf` (whose length must be a multiple of `plan.len()`),
+/// reusing `scratch` across every chunk with zero heap allocations.
+pub fn FftPlan.process_batch_with_scratch(
+    plan: FftPlan,
+    mut buf: [Complex64],
+    mut scratch: [Complex64],
+) {
+    plan.process_with_scratch(mut buf, mut scratch)
+}
+
+/// Convenience in-place FFT that allocates a temporary scratch buffer of size
+/// `plan.get_inplace_scratch_len()`.
+pub fn FftPlan.process(plan: FftPlan, mut buf: [Complex64]) {
+    let scratch: Vec<Complex64> = Vec.filled<Complex64>(plan.inplace_scratch_len, Complex64.zero())
+    let sv: [Complex64] = scratch.slice_mut(0u64, scratch.len())
+    plan.process_with_scratch(mut buf, mut sv)
+}
+
+/// Computes the planned FFT out-of-place from `input` into `output`, using `scratch`
+/// (ZERO heap allocations). Matches `rustfft::Fft::process_outofplace_with_scratch`.
+pub fn FftPlan.process_outofplace_with_scratch(
+    plan: FftPlan,
+    mut input: [Complex64],
+    mut output: [Complex64],
+    mut scratch: [Complex64],
+) {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        return
+    }
+    let total: u64 = input.len()
+    assert output.len() == total
+    assert total % n == 0u64
+    assert scratch.len() >= plan.outofplace_scratch_len
+    let off: u64 = 0u64
+    while off < total {
+        exec_chunk_immut64(plan, input, off, mut output, mut scratch)
+        off += n
+    }
+}
+
+/// Computes the planned FFT out-of-place while keeping `input` completely untouched,
+/// using `scratch` (ZERO heap allocations). Matches `rustfft::Fft::process_immutable_with_scratch`.
+pub fn FftPlan.process_immutable_with_scratch(
+    plan: FftPlan,
+    input: [Complex64],
+    mut output: [Complex64],
+    mut scratch: [Complex64],
+) {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        return
+    }
+    let total: u64 = input.len()
+    assert output.len() == total
+    assert total % n == 0u64
+    assert scratch.len() >= plan.immut_scratch_len
+    let off: u64 = 0u64
+    while off < total {
+        exec_chunk_immut64(plan, input, off, mut output, mut scratch)
+        off += n
+    }
+}

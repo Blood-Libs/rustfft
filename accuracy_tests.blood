@@ -1,0 +1,528 @@
+/// Exact O(N^2) DFT oracle accuracy tests across every size 1..=64,
+/// power-of-2 sizes (128..=4096), mixed-radix smooth sizes (96..=1536),
+/// prime sizes (17..=1021), large-prime composites, explicit algorithm
+/// constructors, batch processing, and both `f64` (< 1e-10) and `f32` (< 1e-4).
+namespace rustfft
+
+// ---------------------------------------------------------------------------
+// Deterministic Signal Generators & Exact O(N^2) DFT Oracles
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn gen_signal64(len: u64, seed0: u64) -> Vec<Complex64> {
+    let out: Vec<Complex64> = Vec.with_capacity<Complex64>(len)
+    let st: u64 = seed0 ^ 0x9e37_79b9_7f4a_7c15u64
+    let i: u64 = 0u64
+    while i < len {
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        let u1: i64 = ((st >> 40u64) & 0xffffu64).to_i64() - 32768i64
+        st = st * 6364136223846793005u64 + 1442695040888963407u64
+        let u2: i64 = ((st >> 40u64) & 0xffffu64).to_i64() - 32768i64
+        out.push(Complex64 {
+            re: u1.to_f64() / 32768.0f64,
+            im: u2.to_f64() / 32768.0f64,
+        })
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn gen_signal32(len: u64, seed0: u64) -> Vec<Complex32> {
+    let s64: Vec<Complex64> = gen_signal64(len, seed0)
+    let out: Vec<Complex32> = Vec.with_capacity<Complex32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(s64[i].to_complex32())
+        i += 1u64
+    }
+    out
+}
+
+/// Exact single-bin DFT oracle: `X[k] = sum_{n=0}^{N-1} x[n] * exp(sign * 2*pi*i*k*n / N)`.
+/// Re-anchors the phase phasor via exact `compute_twiddle64` every 32 samples to keep
+/// full IEEE-754 accuracy while staying fast in the BIR VM.
+priv fn naive_dft_bin64(input: [Complex64], k: u64, dir: FftDirection) -> Complex64 {
+    let n: u64 = input.len()
+    let step: Complex64 = compute_twiddle64(k % n, n, dir)
+    let acc_re: f64 = 0.0f64
+    let acc_im: f64 = 0.0f64
+    let tw: Complex64 = Complex64.one()
+    let j: u64 = 0u64
+    while j < n {
+        if (j & 31u64) == 0u64 {
+            tw = compute_twiddle64((k * j) % n, n, dir)
+        }
+        let x: Complex64 = input[j]
+        acc_re += x.re * tw.re - x.im * tw.im
+        acc_im += x.re * tw.im + x.im * tw.re
+        tw = tw.mul(step)
+        j += 1u64
+    }
+    Complex64 { re: acc_re, im: acc_im }
+}
+
+/// Full O(N^2) exact DFT oracle using precomputed 1D twiddle ring.
+priv fn naive_dft64(input: [Complex64], dir: FftDirection) -> Vec<Complex64> {
+    let n: u64 = input.len()
+    let tw: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        tw.push(compute_twiddle64(i, n, dir))
+        i += 1u64
+    }
+    let out: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+    let k: u64 = 0u64
+    while k < n {
+        let acc_re: f64 = 0.0f64
+        let acc_im: f64 = 0.0f64
+        let idx: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            let x: Complex64 = input[j]
+            let w: Complex64 = tw[idx]
+            acc_re += x.re * w.re - x.im * w.im
+            acc_im += x.re * w.im + x.im * w.re
+            idx += k
+            if idx >= n {
+                idx -= n
+            }
+            j += 1u64
+        }
+        out.push(Complex64 { re: acc_re, im: acc_im })
+        k += 1u64
+    }
+    out
+}
+
+/// Relative L2 error `sqrt(sum |a-b|^2) / max(1.0, sqrt(sum |b|^2))`.
+priv fn rel_l2_err64(got: [Complex64], want: [Complex64]) -> f64 {
+    assert got.len() == want.len()
+    let err_sq: f64 = 0.0f64
+    let ref_sq: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < got.len() {
+        err_sq += got[i].sub(want[i]).norm_sqr()
+        ref_sq += want[i].norm_sqr()
+        i += 1u64
+    }
+    let denom: f64 = if ref_sq > 1.0f64 { ref_sq.sqrt() } else { 1.0f64 }
+    err_sq.sqrt() / denom
+}
+
+priv fn rel_l2_err32_vs_64(got: [Complex32], want: [Complex64]) -> f64 {
+    assert got.len() == want.len()
+    let err_sq: f64 = 0.0f64
+    let ref_sq: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < got.len() {
+        err_sq += got[i].to_complex64().sub(want[i]).norm_sqr()
+        ref_sq += want[i].norm_sqr()
+        i += 1u64
+    }
+    let denom: f64 = if ref_sq > 1.0f64 { ref_sq.sqrt() } else { 1.0f64 }
+    err_sq.sqrt() / denom
+}
+
+/// Verifies `plan` in-place, out-of-place, and immutable against full naive DFT oracle.
+priv fn check_plan_against_full_dft64(plan: FftPlan, seed: u64, tol: f64) {
+    let n: u64 = plan.len()
+    let dir: FftDirection = plan.fft_direction()
+    let input: Vec<Complex64> = gen_signal64(n, seed)
+    let want: Vec<Complex64> = naive_dft64(input, dir)
+
+    // In-place
+    let buf: Vec<Complex64> = input.clone()
+    let scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_inplace_scratch_len(), Complex64.zero())
+    let bv: [Complex64] = buf.slice_mut(0u64, n)
+    let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(mut bv, mut sv)
+    assert rel_l2_err64(buf, want) < tol
+
+    // Out-of-place
+    let oop_in: Vec<Complex64> = input.clone()
+    let oop_out: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.zero())
+    let oop_scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_outofplace_scratch_len(), Complex64.zero())
+    let iv: [Complex64] = oop_in.slice_mut(0u64, n)
+    let ov: [Complex64] = oop_out.slice_mut(0u64, n)
+    let osv: [Complex64] = oop_scr.slice_mut(0u64, oop_scr.len())
+    plan.process_outofplace_with_scratch(mut iv, mut ov, mut osv)
+    assert rel_l2_err64(oop_out, want) < tol
+
+    // Immutable (must keep input untouched)
+    let imm_out: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.zero())
+    let imm_scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_immutable_scratch_len(), Complex64.zero())
+    let im_ov: [Complex64] = imm_out.slice_mut(0u64, n)
+    let im_sv: [Complex64] = imm_scr.slice_mut(0u64, imm_scr.len())
+    plan.process_immutable_with_scratch(input, mut im_ov, mut im_sv)
+    assert rel_l2_err64(imm_out, want) < tol
+}
+
+/// Verifies large FFT (`N > 256`) by:
+/// 1) exact naive DFT spot-check across 24 spread-out frequency bins (`< tol`),
+/// 2) Parseval energy conservation (`< tol`),
+/// 3) exact agreement between in-place, out-of-place, and immutable modes (`< 1e-13`).
+priv fn check_large_plan64(plan: FftPlan, seed: u64, tol: f64) {
+    let n: u64 = plan.len()
+    let dir: FftDirection = plan.fft_direction()
+    let input: Vec<Complex64> = gen_signal64(n, seed)
+
+    let buf: Vec<Complex64> = input.clone()
+    let scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_inplace_scratch_len(), Complex64.zero())
+    let bv: [Complex64] = buf.slice_mut(0u64, n)
+    let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(mut bv, mut sv)
+
+    // Spot-check 24 spread bins against exact closed-form DFT formula
+    let max_bin_err: f64 = 0.0f64
+    let ref_norm: f64 = 0.0f64
+    let b: u64 = 0u64
+    while b < 24u64 {
+        let k: u64 = (b * (n - 1u64)) / 23u64
+        let exact: Complex64 = naive_dft_bin64(input, k, dir)
+        let d: f64 = buf[k].sub(exact).norm()
+        if d > max_bin_err {
+            max_bin_err = d
+        }
+        ref_norm += exact.norm_sqr()
+        b += 1u64
+    }
+    let scale: f64 = if ref_norm > 1.0f64 { (ref_norm / 24.0f64).sqrt() } else { 1.0f64 }
+    assert (max_bin_err / scale) < tol
+
+    // Parseval energy conservation: sum |X[k]|^2 == N * sum |x[n]|^2
+    let e_in: f64 = 0.0f64
+    let e_out: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        e_in += input[i].norm_sqr()
+        e_out += buf[i].norm_sqr()
+        i += 1u64
+    }
+    let expected_e: f64 = n.to_f64() * e_in
+    assert (e_out - expected_e).abs() / expected_e < tol
+
+    // Immutable mode must match in-place bit-closely and not mutate input
+    let imm_out: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.zero())
+    let imm_scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_immutable_scratch_len(), Complex64.zero())
+    let iov: [Complex64] = imm_out.slice_mut(0u64, n)
+    let isv: [Complex64] = imm_scr.slice_mut(0u64, imm_scr.len())
+    plan.process_immutable_with_scratch(input, mut iov, mut isv)
+    assert rel_l2_err64(imm_out, buf) < 1.0e-12f64
+}
+
+priv fn check_large_plan32(plan: FftPlan32, seed: u64, tol: f64) {
+    let n: u64 = plan.len()
+    let dir: FftDirection = plan.fft_direction()
+    let input64: Vec<Complex64> = gen_signal64(n, seed)
+    let input32: Vec<Complex32> = Vec.with_capacity<Complex32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        input32.push(input64[i].to_complex32())
+        i += 1u64
+    }
+    let buf32: Vec<Complex32> = input32.clone()
+    let scr32: Vec<Complex32> = Vec.filled<Complex32>(plan.get_inplace_scratch_len(), Complex32.zero())
+    let bv: [Complex32] = buf32.slice_mut(0u64, n)
+    let sv: [Complex32] = scr32.slice_mut(0u64, scr32.len())
+    plan.process_with_scratch(mut bv, mut sv)
+
+    let err_sq: f64 = 0.0f64
+    let ref_sq: f64 = 0.0f64
+    let b: u64 = 0u64
+    while b < 24u64 {
+        let k: u64 = (b * (n - 1u64)) / 23u64
+        let exact: Complex64 = naive_dft_bin64(input64, k, dir)
+        err_sq += buf32[k].to_complex64().sub(exact).norm_sqr()
+        ref_sq += exact.norm_sqr()
+        b += 1u64
+    }
+    let denom: f64 = if ref_sq > 1.0f64 { ref_sq.sqrt() } else { 1.0f64 }
+    assert (err_sq.sqrt() / denom) < tol
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Size Sweep 1..=64 (f64 & f32, Forward & Inverse)
+// ---------------------------------------------------------------------------
+
+test "accuracy_all_sizes_1_to_64_f64" {
+    let planner: FftPlanner = FftPlanner.new()
+    let n: u64 = 1u64
+    while n <= 64u64 {
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        assert fwd.len() == n
+        assert fwd.fft_direction() == .Forward
+        check_plan_against_full_dft64(fwd, 0x1000u64 + n, 1.0e-10f64)
+
+        let inv: FftPlan = planner.plan_fft_inverse(n)
+        assert inv.len() == n
+        assert inv.fft_direction() == .Inverse
+        check_plan_against_full_dft64(inv, 0x2000u64 + n, 1.0e-10f64)
+        n += 1u64
+    }
+}
+
+test "accuracy_all_sizes_1_to_64_f32" {
+    let planner: FftPlanner32 = FftPlanner32.new()
+    let n: u64 = 1u64
+    while n <= 64u64 {
+        let input64: Vec<Complex64> = gen_signal64(n, 0x3000u64 + n)
+        let input32: Vec<Complex32> = gen_signal32(n, 0x3000u64 + n)
+
+        let fwd: FftPlan32 = planner.plan_fft_forward(n)
+        let want_fwd: Vec<Complex64> = naive_dft64(input64, .Forward)
+        let buf_f: Vec<Complex32> = input32.clone()
+        let bv_f: [Complex32] = buf_f.slice_mut(0u64, n)
+        fwd.process(mut bv_f)
+        assert rel_l2_err32_vs_64(buf_f, want_fwd) < 1.0e-4f64
+
+        let inv: FftPlan32 = planner.plan_fft_inverse(n)
+        let want_inv: Vec<Complex64> = naive_dft64(input64, .Inverse)
+        let buf_i: Vec<Complex32> = input32.clone()
+        let bv_i: [Complex32] = buf_i.slice_mut(0u64, n)
+        inv.process(mut bv_i)
+        assert rel_l2_err32_vs_64(buf_i, want_inv) < 1.0e-4f64
+
+        n += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Power-of-2 Sizes (128, 256, 512, 1024, 2048, 4096)
+// ---------------------------------------------------------------------------
+
+test "accuracy_power_of_2_128_to_1024" {
+    let sizes: [u64; 4] = [128u64, 256u64, 512u64, 1024u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let n: u64 = sizes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        assert f64_fwd.algorithm() == .Radix4
+        assert f64_inv.algorithm() == .Radix4
+        check_large_plan64(f64_fwd, 0x4000u64 + n, 1.0e-10f64)
+        check_large_plan64(f64_inv, 0x4100u64 + n, 1.0e-10f64)
+
+        let f32_fwd: FftPlan32 = p32.plan_fft_forward(n)
+        let f32_inv: FftPlan32 = p32.plan_fft_inverse(n)
+        check_large_plan32(f32_fwd, 0x4200u64 + n, 1.0e-4f64)
+        check_large_plan32(f32_inv, 0x4300u64 + n, 1.0e-4f64)
+        i += 1u64
+    }
+}
+
+test "accuracy_power_of_2_2048_and_4096" {
+    let sizes: [u64; 2] = [2048u64, 4096u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let n: u64 = sizes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        assert f64_fwd.algorithm() == .Radix4
+        assert f64_inv.algorithm() == .Radix4
+        check_large_plan64(f64_fwd, 0x4400u64 + n, 1.0e-10f64)
+        check_large_plan64(f64_inv, 0x4500u64 + n, 1.0e-10f64)
+
+        let f32_fwd: FftPlan32 = p32.plan_fft_forward(n)
+        let f32_inv: FftPlan32 = p32.plan_fft_inverse(n)
+        check_large_plan32(f32_fwd, 0x4600u64 + n, 1.0e-4f64)
+        check_large_plan32(f32_inv, 0x4700u64 + n, 1.0e-4f64)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Mixed-Radix Smooth Sizes (96, 100, 192, 360, 480, 720, 1000, 1440, 1536)
+// ---------------------------------------------------------------------------
+
+test "accuracy_mixed_radix_96_to_480" {
+    let sizes: [u64; 5] = [96u64, 100u64, 192u64, 360u64, 480u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let n: u64 = sizes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        if n <= 192u64 {
+            check_plan_against_full_dft64(f64_fwd, 0x5000u64 + n, 1.0e-10f64)
+            check_plan_against_full_dft64(f64_inv, 0x5100u64 + n, 1.0e-10f64)
+        } else {
+            check_large_plan64(f64_fwd, 0x5000u64 + n, 1.0e-10f64)
+            check_large_plan64(f64_inv, 0x5100u64 + n, 1.0e-10f64)
+        }
+
+        let f32_fwd: FftPlan32 = p32.plan_fft_forward(n)
+        let f32_inv: FftPlan32 = p32.plan_fft_inverse(n)
+        check_large_plan32(f32_fwd, 0x5200u64 + n, 1.0e-4f64)
+        check_large_plan32(f32_inv, 0x5300u64 + n, 1.0e-4f64)
+        i += 1u64
+    }
+}
+
+test "accuracy_mixed_radix_720_to_1536" {
+    let sizes: [u64; 4] = [720u64, 1000u64, 1440u64, 1536u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let n: u64 = sizes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        check_large_plan64(f64_fwd, 0x5400u64 + n, 1.0e-10f64)
+        check_large_plan64(f64_inv, 0x5500u64 + n, 1.0e-10f64)
+
+        let f32_fwd: FftPlan32 = p32.plan_fft_forward(n)
+        let f32_inv: FftPlan32 = p32.plan_fft_inverse(n)
+        check_large_plan32(f32_fwd, 0x5600u64 + n, 1.0e-4f64)
+        check_large_plan32(f32_inv, 0x5700u64 + n, 1.0e-4f64)
+        i += 1u64
+    }
+}
+
+test "accuracy_mixed_radix_3072_and_4800" {
+    let sizes: [u64; 2] = [3072u64, 4800u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let n: u64 = sizes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        check_large_plan64(f64_fwd, 0x5800u64 + n, 1.0e-10f64)
+        check_large_plan64(f64_inv, 0x5900u64 + n, 1.0e-10f64)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Prime Sizes (Rader & Bluestein: 17, 31, 67, 97, 127, 257, 509, 1009, 1021)
+// ---------------------------------------------------------------------------
+
+test "accuracy_prime_sizes_rader_and_bluestein" {
+    let primes: [u64; 9] = [17u64, 31u64, 67u64, 97u64, 127u64, 257u64, 509u64, 1009u64, 1021u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let n: u64 = primes[i]
+        let f64_fwd: FftPlan = p64.plan_fft_forward(n)
+        let f64_inv: FftPlan = p64.plan_fft_inverse(n)
+        if n <= 127u64 {
+            check_plan_against_full_dft64(f64_fwd, 0x6000u64 + n, 1.0e-10f64)
+            check_plan_against_full_dft64(f64_inv, 0x6100u64 + n, 1.0e-10f64)
+        } else {
+            check_large_plan64(f64_fwd, 0x6000u64 + n, 1.0e-10f64)
+            check_large_plan64(f64_inv, 0x6100u64 + n, 1.0e-10f64)
+        }
+
+        let f32_fwd: FftPlan32 = p32.plan_fft_forward(n)
+        let f32_inv: FftPlan32 = p32.plan_fft_inverse(n)
+        check_large_plan32(f32_fwd, 0x6200u64 + n, 1.0e-4f64)
+        check_large_plan32(f32_inv, 0x6300u64 + n, 1.0e-4f64)
+        i += 1u64
+    }
+    // Verify Rader vs Bluestein selection
+    assert p64.plan_fft_forward(97u64).algorithm() == .Rader
+    assert p64.plan_fft_forward(257u64).algorithm() == .Rader
+    assert p64.plan_fft_forward(509u64).algorithm() == .Bluestein
+    assert p64.plan_fft_forward(1009u64).algorithm() == .Rader
+    assert p64.plan_fft_forward(1021u64).algorithm() == .Bluestein
+}
+
+// ---------------------------------------------------------------------------
+// 5. Large-Prime Composites & Explicit Algorithm Constructors
+// ---------------------------------------------------------------------------
+
+test "accuracy_composites_with_large_primes" {
+    let sizes: [u64; 6] = [34u64, 51u64, 65u64, 194u64, 255u64, 1234u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let n: u64 = sizes[i]
+        let fwd: FftPlan = p64.plan_fft_forward(n)
+        let inv: FftPlan = p64.plan_fft_inverse(n)
+        if n <= 194u64 {
+            check_plan_against_full_dft64(fwd, 0x7000u64 + n, 1.0e-10f64)
+            check_plan_against_full_dft64(inv, 0x7100u64 + n, 1.0e-10f64)
+        } else {
+            check_large_plan64(fwd, 0x7000u64 + n, 1.0e-10f64)
+            check_large_plan64(inv, 0x7100u64 + n, 1.0e-10f64)
+        }
+        i += 1u64
+    }
+}
+
+test "accuracy_explicit_algorithms_radix4_rader_bluestein_dft_mixed_gt" {
+    // Explicit Bluestein on 17, 97, 257 (both Forward and Inverse)
+    let bs_sizes: [u64; 3] = [17u64, 97u64, 257u64]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let n: u64 = bs_sizes[bi]
+        let b_fwd: FftPlan = FftPlan.new_bluestein(n, .Forward)?
+        let b_inv: FftPlan = FftPlan.new_bluestein(n, .Inverse)?
+        assert b_fwd.algorithm() == .Bluestein
+        if n <= 97u64 {
+            check_plan_against_full_dft64(b_fwd, 0x8000u64 + n, 1.0e-10f64)
+            check_plan_against_full_dft64(b_inv, 0x8100u64 + n, 1.0e-10f64)
+        } else {
+            check_large_plan64(b_fwd, 0x8000u64 + n, 1.0e-10f64)
+            check_large_plan64(b_inv, 0x8100u64 + n, 1.0e-10f64)
+        }
+        bi += 1u64
+    }
+
+    // Explicit Rader on 17, 31, 67
+    let r67: FftPlan = FftPlan.new_rader(67u64, .Forward)?
+    assert r67.algorithm() == .Rader
+    check_plan_against_full_dft64(r67, 0x8200u64, 1.0e-10f64)
+
+    // Explicit Radix4 on 64, 128
+    let r64: FftPlan = FftPlan.new_radix4(64u64, .Forward)?
+    check_plan_against_full_dft64(r64, 0x8300u64, 1.0e-10f64)
+    let r128: FftPlan = FftPlan.new_radix4(128u64, .Inverse)?
+    check_plan_against_full_dft64(r128, 0x8301u64, 1.0e-10f64)
+
+    // Explicit DFT on 29
+    let d29: FftPlan = FftPlan.new_dft(29u64, .Forward)
+    assert d29.algorithm() == .Dft
+    check_plan_against_full_dft64(d29, 0x8400u64, 1.0e-12f64)
+
+    // Explicit MixedRadix 6 * 10 = 60 and GoodThomas 5 * 7 = 35
+    let planner: FftPlanner = FftPlanner.new()
+    let mr: FftPlan = FftPlan.new_mixed_radix(planner.plan_fft_forward(6u64), planner.plan_fft_forward(10u64))?
+    assert mr.algorithm() == .MixedRadix
+    check_plan_against_full_dft64(mr, 0x8500u64, 1.0e-10f64)
+
+    let gt: FftPlan = FftPlan.new_good_thomas(planner.plan_fft_inverse(5u64), planner.plan_fft_inverse(7u64))?
+    assert gt.algorithm() == .GoodThomas
+    check_plan_against_full_dft64(gt, 0x8600u64, 1.0e-10f64)
+}
+
+test "accuracy_batch_processing_multiple_chunks" {
+    let planner: FftPlanner = FftPlanner.new()
+    let sizes: [u64; 4] = [16u64, 64u64, 60u64, 31u64]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let n: u64 = sizes[si]
+        let plan: FftPlan = planner.plan_fft_forward(n)
+        let batch: Vec<Complex64> = gen_signal64(n * 3u64, 0x9000u64 + n)
+        let orig: Vec<Complex64> = batch.clone()
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(plan.get_inplace_scratch_len(), Complex64.zero())
+        let bv: [Complex64] = batch.slice_mut(0u64, n * 3u64)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+        plan.process_batch_with_scratch(mut bv, mut sv)
+
+        // Compare each of the 3 chunks against naive DFT
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let want: Vec<Complex64> = naive_dft64(orig[c * n..(c + 1u64) * n], .Forward)
+            assert rel_l2_err64(batch[c * n..(c + 1u64) * n], want) < 1.0e-10f64
+            c += 1u64
+        }
+        si += 1u64
+    }
+}

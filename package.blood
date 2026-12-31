@@ -1,0 +1,15 @@
+/// Pure Blood arbitrary-length Complex & Real Fast Fourier Transform library
+/// ported from `rustfft 6.4.1` (MIT/Apache-2.0): precomputed `FftPlanner` and
+/// zero-allocation `FftPlan` / `FftPlan32`, unrolled small butterflies (N=1..32),
+/// SIMD-accelerated Radix-4 & mixed-radix `2^a * 3^b * 5^c * 7^d` (`RadixN`),
+/// Good-Thomas prime-factor, Rader's & Bluestein's chirp-z algorithms for
+/// arbitrary primes and composites, plus `RealFft` real-to-complex helpers.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rustfft"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

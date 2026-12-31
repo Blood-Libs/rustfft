@@ -1,0 +1,647 @@
+/// Fully unrolled single-precision (`Complex32`) small-size FFT butterflies
+/// for N = 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, and 32 with exact compile-time
+/// trigonometric constants (zero trig calls, zero heap allocations).
+namespace rustfft
+
+// Exact IEEE-754 f32 butterfly trigonometric constants
+priv const BF32_SQRT3_2: f32 = 0.866025388f32
+priv const BF32_INV_SQRT2: f32 = 0.707106769f32
+
+priv const BF32_C5_1: f32 = 0.309017003f32
+priv const BF32_S5_1: f32 = 0.951056540f32
+priv const BF32_C5_2: f32 = -0.809017003f32
+priv const BF32_S5_2: f32 = 0.587785244f32
+
+priv const BF32_C7_1: f32 = 0.623489797f32
+priv const BF32_S7_1: f32 = 0.781831503f32
+priv const BF32_C7_2: f32 = -0.222520933f32
+priv const BF32_S7_2: f32 = 0.974927902f32
+priv const BF32_C7_3: f32 = -0.900968850f32
+priv const BF32_S7_3: f32 = 0.433883727f32
+
+priv const BF32_C9_1: f32 = 0.766044438f32
+priv const BF32_S9_1: f32 = 0.642787635f32
+priv const BF32_C9_2: f32 = 0.173648179f32
+priv const BF32_S9_2: f32 = 0.984807730f32
+priv const BF32_C9_4: f32 = -0.939692616f32
+priv const BF32_S9_4: f32 = 0.342020154f32
+
+priv const BF32_C16_1: f32 = 0.923879504f32
+priv const BF32_S16_1: f32 = 0.382683426f32
+
+priv const BF32_C32_1: f32 = 0.980785251f32
+priv const BF32_S32_1: f32 = 0.195090324f32
+priv const BF32_C32_3: f32 = 0.831469595f32
+priv const BF32_S32_3: f32 = 0.555570245f32
+
+@inline(always)
+priv fn dir_sign32(dir: FftDirection) -> f32 {
+    match dir {
+        .Forward => -1.0f32,
+        .Inverse => 1.0f32,
+    }
+}
+
+/// 2-point butterfly in registers, returning `(a + b, a - b)`.
+@inline(always)
+priv fn bf2_pair32(a: Complex32, b: Complex32) -> (Complex32, Complex32) {
+    (
+        Complex32 { re: a.re + b.re, im: a.im + b.im },
+        Complex32 { re: a.re - b.re, im: a.im - b.im },
+    )
+}
+
+/// 3-point butterfly in registers.
+@inline(always)
+priv fn bf3_triple32(
+    x0: Complex32,
+    x1: Complex32,
+    x2: Complex32,
+    s3: f32,
+) -> (Complex32, Complex32, Complex32) {
+    let xp_re: f32 = x1.re + x2.re
+    let xp_im: f32 = x1.im + x2.im
+    let xn_re: f32 = x1.re - x2.re
+    let xn_im: f32 = x1.im - x2.im
+    let y0: Complex32 = Complex32 { re: x0.re + xp_re, im: x0.im + xp_im }
+    let ta_re: f32 = x0.re - 0.5f32 * xp_re
+    let ta_im: f32 = x0.im - 0.5f32 * xp_im
+    let tb_re: f32 = -s3 * xn_im
+    let tb_im: f32 = s3 * xn_re
+    (
+        y0,
+        Complex32 { re: ta_re + tb_re, im: ta_im + tb_im },
+        Complex32 { re: ta_re - tb_re, im: ta_im - tb_im },
+    )
+}
+
+/// 4-point butterfly in registers.
+@inline(always)
+priv fn bf4_quad32(
+    x0: Complex32,
+    x1: Complex32,
+    x2: Complex32,
+    x3: Complex32,
+    dir: FftDirection,
+) -> (Complex32, Complex32, Complex32, Complex32) {
+    let t0_re: f32 = x0.re + x2.re
+    let t0_im: f32 = x0.im + x2.im
+    let t2_re: f32 = x0.re - x2.re
+    let t2_im: f32 = x0.im - x2.im
+    let t1_re: f32 = x1.re + x3.re
+    let t1_im: f32 = x1.im + x3.im
+    let d_re: f32 = x1.re - x3.re
+    let d_im: f32 = x1.im - x3.im
+    let (r_re, r_im): (f32, f32) = match dir {
+        .Forward => (d_im, -d_re),
+        .Inverse => (-d_im, d_re),
+    }
+    (
+        Complex32 { re: t0_re + t1_re, im: t0_im + t1_im },
+        Complex32 { re: t2_re + r_re, im: t2_im + r_im },
+        Complex32 { re: t0_re - t1_re, im: t0_im - t1_im },
+        Complex32 { re: t2_re - r_re, im: t2_im - r_im },
+    )
+}
+
+/// In-place 2-point butterfly at `buf[off..off+2]`.
+@inline(always)
+pub fn butterfly2_32(mut buf: [Complex32], off: u64) {
+    let a: Complex32 = buf[off]
+    let b: Complex32 = buf[off + 1u64]
+    buf[off] = Complex32 { re: a.re + b.re, im: a.im + b.im }
+    buf[off + 1u64] = Complex32 { re: a.re - b.re, im: a.im - b.im }
+}
+
+/// In-place 3-point butterfly at `buf[off..off+3]`.
+@inline(always)
+pub fn butterfly3_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let s3: f32 = dir_sign32(dir) * BF32_SQRT3_2
+    let (y0, y1, y2): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off],
+        buf[off + 1u64],
+        buf[off + 2u64],
+        s3,
+    )
+    buf[off] = y0
+    buf[off + 1u64] = y1
+    buf[off + 2u64] = y2
+}
+
+/// In-place 4-point butterfly at `buf[off..off+4]`.
+@inline(always)
+pub fn butterfly4_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let (y0, y1, y2, y3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off],
+        buf[off + 1u64],
+        buf[off + 2u64],
+        buf[off + 3u64],
+        dir,
+    )
+    buf[off] = y0
+    buf[off + 1u64] = y1
+    buf[off + 2u64] = y2
+    buf[off + 3u64] = y3
+}
+
+/// In-place 5-point butterfly at `buf[off..off+5]`.
+@inline
+pub fn butterfly5_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let sign: f32 = dir_sign32(dir)
+    let w1_im: f32 = sign * BF32_S5_1
+    let w2_im: f32 = sign * BF32_S5_2
+
+    let x0: Complex32 = buf[off]
+    let x1: Complex32 = buf[off + 1u64]
+    let x2: Complex32 = buf[off + 2u64]
+    let x3: Complex32 = buf[off + 3u64]
+    let x4: Complex32 = buf[off + 4u64]
+
+    let x14p_re: f32 = x1.re + x4.re
+    let x14p_im: f32 = x1.im + x4.im
+    let x14n_re: f32 = x1.re - x4.re
+    let x14n_im: f32 = x1.im - x4.im
+    let x23p_re: f32 = x2.re + x3.re
+    let x23p_im: f32 = x2.im + x3.im
+    let x23n_re: f32 = x2.re - x3.re
+    let x23n_im: f32 = x2.im - x3.im
+
+    buf[off] = Complex32 { re: x0.re + x14p_re + x23p_re, im: x0.im + x14p_im + x23p_im }
+
+    let b14re_a: f32 = x0.re + BF32_C5_1 * x14p_re + BF32_C5_2 * x23p_re
+    let b14re_b: f32 = w1_im * x14n_im + w2_im * x23n_im
+    let b23re_a: f32 = x0.re + BF32_C5_2 * x14p_re + BF32_C5_1 * x23p_re
+    let b23re_b: f32 = w2_im * x14n_im - w1_im * x23n_im
+
+    let b14im_a: f32 = x0.im + BF32_C5_1 * x14p_im + BF32_C5_2 * x23p_im
+    let b14im_b: f32 = w1_im * x14n_re + w2_im * x23n_re
+    let b23im_a: f32 = x0.im + BF32_C5_2 * x14p_im + BF32_C5_1 * x23p_im
+    let b23im_b: f32 = w2_im * x14n_re - w1_im * x23n_re
+
+    buf[off + 1u64] = Complex32 { re: b14re_a - b14re_b, im: b14im_a + b14im_b }
+    buf[off + 2u64] = Complex32 { re: b23re_a - b23re_b, im: b23im_a + b23im_b }
+    buf[off + 3u64] = Complex32 { re: b23re_a + b23re_b, im: b23im_a - b23im_b }
+    buf[off + 4u64] = Complex32 { re: b14re_a + b14re_b, im: b14im_a - b14im_b }
+}
+
+/// In-place 6-point butterfly (Good-Thomas 2x3, zero extra twiddles) at `buf[off..off+6]`.
+@inline
+pub fn butterfly6_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let s3: f32 = dir_sign32(dir) * BF32_SQRT3_2
+    let (a0, a1, a2): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off],
+        buf[off + 2u64],
+        buf[off + 4u64],
+        s3,
+    )
+    let (b0, b1, b2): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off + 3u64],
+        buf[off + 5u64],
+        buf[off + 1u64],
+        s3,
+    )
+    let (r0a, r0b): (Complex32, Complex32) = bf2_pair32(a0, b0)
+    let (r1a, r1b): (Complex32, Complex32) = bf2_pair32(a1, b1)
+    let (r2a, r2b): (Complex32, Complex32) = bf2_pair32(a2, b2)
+
+    buf[off] = r0a
+    buf[off + 1u64] = r1b
+    buf[off + 2u64] = r2a
+    buf[off + 3u64] = r0b
+    buf[off + 4u64] = r1a
+    buf[off + 5u64] = r2b
+}
+
+/// In-place 7-point butterfly at `buf[off..off+7]`.
+@inline
+pub fn butterfly7_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let sign: f32 = dir_sign32(dir)
+    let w1_im: f32 = sign * BF32_S7_1
+    let w2_im: f32 = sign * BF32_S7_2
+    let w3_im: f32 = sign * BF32_S7_3
+
+    let x0: Complex32 = buf[off]
+    let x1: Complex32 = buf[off + 1u64]
+    let x2: Complex32 = buf[off + 2u64]
+    let x3: Complex32 = buf[off + 3u64]
+    let x4: Complex32 = buf[off + 4u64]
+    let x5: Complex32 = buf[off + 5u64]
+    let x6: Complex32 = buf[off + 6u64]
+
+    let x16p_re: f32 = x1.re + x6.re
+    let x16p_im: f32 = x1.im + x6.im
+    let x16n_re: f32 = x1.re - x6.re
+    let x16n_im: f32 = x1.im - x6.im
+    let x25p_re: f32 = x2.re + x5.re
+    let x25p_im: f32 = x2.im + x5.im
+    let x25n_re: f32 = x2.re - x5.re
+    let x25n_im: f32 = x2.im - x5.im
+    let x34p_re: f32 = x3.re + x4.re
+    let x34p_im: f32 = x3.im + x4.im
+    let x34n_re: f32 = x3.re - x4.re
+    let x34n_im: f32 = x3.im - x4.im
+
+    buf[off] = Complex32 {
+        re: x0.re + x16p_re + x25p_re + x34p_re,
+        im: x0.im + x16p_im + x25p_im + x34p_im,
+    }
+
+    let x16re_a: f32 = x0.re + BF32_C7_1 * x16p_re + BF32_C7_2 * x25p_re + BF32_C7_3 * x34p_re
+    let x16re_b: f32 = w1_im * x16n_im + w2_im * x25n_im + w3_im * x34n_im
+    let x25re_a: f32 = x0.re + BF32_C7_1 * x34p_re + BF32_C7_2 * x16p_re + BF32_C7_3 * x25p_re
+    let x25re_b: f32 = -w1_im * x34n_im + w2_im * x16n_im - w3_im * x25n_im
+    let x34re_a: f32 = x0.re + BF32_C7_1 * x25p_re + BF32_C7_2 * x34p_re + BF32_C7_3 * x16p_re
+    let x34re_b: f32 = -w1_im * x25n_im + w2_im * x34n_im + w3_im * x16n_im
+
+    let x16im_a: f32 = x0.im + BF32_C7_1 * x16p_im + BF32_C7_2 * x25p_im + BF32_C7_3 * x34p_im
+    let x16im_b: f32 = w1_im * x16n_re + w2_im * x25n_re + w3_im * x34n_re
+    let x25im_a: f32 = x0.im + BF32_C7_1 * x34p_im + BF32_C7_2 * x16p_im + BF32_C7_3 * x25p_im
+    let x25im_b: f32 = -w1_im * x34n_re + w2_im * x16n_re - w3_im * x25n_re
+    let x34im_a: f32 = x0.im + BF32_C7_1 * x25p_im + BF32_C7_2 * x34p_im + BF32_C7_3 * x16p_im
+    let x34im_b: f32 = w1_im * x25n_re - w2_im * x34n_re - w3_im * x16n_re
+
+    buf[off + 1u64] = Complex32 { re: x16re_a - x16re_b, im: x16im_a + x16im_b }
+    buf[off + 2u64] = Complex32 { re: x25re_a - x25re_b, im: x25im_a + x25im_b }
+    buf[off + 3u64] = Complex32 { re: x34re_a - x34re_b, im: x34im_a - x34im_b }
+    buf[off + 4u64] = Complex32 { re: x34re_a + x34re_b, im: x34im_a + x34im_b }
+    buf[off + 5u64] = Complex32 { re: x25re_a + x25re_b, im: x25im_a - x25im_b }
+    buf[off + 6u64] = Complex32 { re: x16re_a + x16re_b, im: x16im_a - x16im_b }
+}
+
+/// In-place 8-point butterfly at `buf[off..off+8]`.
+@inline
+pub fn butterfly8_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let (e0, e1, e2, e3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off],
+        buf[off + 2u64],
+        buf[off + 4u64],
+        buf[off + 6u64],
+        dir,
+    )
+    let (o0, o1, o2, o3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off + 1u64],
+        buf[off + 3u64],
+        buf[off + 5u64],
+        buf[off + 7u64],
+        dir,
+    )
+
+    let t1: Complex32 = rotate_90_32(o1, dir).add(o1).scale(BF32_INV_SQRT2)
+    let t2: Complex32 = rotate_90_32(o2, dir)
+    let t3: Complex32 = rotate_90_32(o3, dir).sub(o3).scale(BF32_INV_SQRT2)
+
+    buf[off] = e0.add(o0)
+    buf[off + 1u64] = e1.add(t1)
+    buf[off + 2u64] = e2.add(t2)
+    buf[off + 3u64] = e3.add(t3)
+    buf[off + 4u64] = e0.sub(o0)
+    buf[off + 5u64] = e1.sub(t1)
+    buf[off + 6u64] = e2.sub(t2)
+    buf[off + 7u64] = e3.sub(t3)
+}
+
+/// In-place 9-point butterfly (3x3 mixed-radix) at `buf[off..off+9]`.
+@inline
+pub fn butterfly9_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let sign: f32 = dir_sign32(dir)
+    let s3: f32 = sign * BF32_SQRT3_2
+    let w1: Complex32 = Complex32 { re: BF32_C9_1, im: sign * BF32_S9_1 }
+    let w2: Complex32 = Complex32 { re: BF32_C9_2, im: sign * BF32_S9_2 }
+    let w4: Complex32 = Complex32 { re: BF32_C9_4, im: sign * BF32_S9_4 }
+
+    let (a0, a1, a2): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off],
+        buf[off + 3u64],
+        buf[off + 6u64],
+        s3,
+    )
+    let (b0, b1_raw, b2_raw): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off + 1u64],
+        buf[off + 4u64],
+        buf[off + 7u64],
+        s3,
+    )
+    let (c0, c1_raw, c2_raw): (Complex32, Complex32, Complex32) = bf3_triple32(
+        buf[off + 2u64],
+        buf[off + 5u64],
+        buf[off + 8u64],
+        s3,
+    )
+
+    let b1: Complex32 = b1_raw.mul(w1)
+    let b2: Complex32 = b2_raw.mul(w2)
+    let c1: Complex32 = c1_raw.mul(w2)
+    let c2: Complex32 = c2_raw.mul(w4)
+
+    let (r00, r10, r20): (Complex32, Complex32, Complex32) = bf3_triple32(a0, b0, c0, s3)
+    let (r01, r11, r21): (Complex32, Complex32, Complex32) = bf3_triple32(a1, b1, c1, s3)
+    let (r02, r12, r22): (Complex32, Complex32, Complex32) = bf3_triple32(a2, b2, c2, s3)
+
+    buf[off] = r00
+    buf[off + 1u64] = r01
+    buf[off + 2u64] = r02
+    buf[off + 3u64] = r10
+    buf[off + 4u64] = r11
+    buf[off + 5u64] = r12
+    buf[off + 6u64] = r20
+    buf[off + 7u64] = r21
+    buf[off + 8u64] = r22
+}
+
+/// In-place 12-point butterfly (Good-Thomas 3x4, zero extra twiddles) at `buf[off..off+12]`.
+@inline
+pub fn butterfly12_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let s3: f32 = dir_sign32(dir) * BF32_SQRT3_2
+    let (a0, a1, a2, a3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off],
+        buf[off + 3u64],
+        buf[off + 6u64],
+        buf[off + 9u64],
+        dir,
+    )
+    let (b0, b1, b2, b3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off + 4u64],
+        buf[off + 7u64],
+        buf[off + 10u64],
+        buf[off + 1u64],
+        dir,
+    )
+    let (c0, c1, c2, c3): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off + 8u64],
+        buf[off + 11u64],
+        buf[off + 2u64],
+        buf[off + 5u64],
+        dir,
+    )
+
+    let (r00, r10, r20): (Complex32, Complex32, Complex32) = bf3_triple32(a0, b0, c0, s3)
+    let (r01, r11, r21): (Complex32, Complex32, Complex32) = bf3_triple32(a1, b1, c1, s3)
+    let (r02, r12, r22): (Complex32, Complex32, Complex32) = bf3_triple32(a2, b2, c2, s3)
+    let (r03, r13, r23): (Complex32, Complex32, Complex32) = bf3_triple32(a3, b3, c3, s3)
+
+    buf[off] = r00
+    buf[off + 1u64] = r11
+    buf[off + 2u64] = r22
+    buf[off + 3u64] = r03
+    buf[off + 4u64] = r10
+    buf[off + 5u64] = r21
+    buf[off + 6u64] = r02
+    buf[off + 7u64] = r13
+    buf[off + 8u64] = r20
+    buf[off + 9u64] = r01
+    buf[off + 10u64] = r12
+    buf[off + 11u64] = r23
+}
+
+/// In-place 16-point split-radix butterfly (8 + 4 + 4) at `buf[off..off+16]`.
+pub fn butterfly16_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let sign: f32 = dir_sign32(dir)
+    let w1: Complex32 = Complex32 { re: BF32_C16_1, im: sign * BF32_S16_1 }
+    let w2: Complex32 = Complex32 { re: BF32_INV_SQRT2, im: sign * BF32_INV_SQRT2 }
+    let w3: Complex32 = Complex32 { re: BF32_S16_1, im: sign * BF32_C16_1 }
+
+    let evens: [Complex32; 8] = [
+        buf[off],
+        buf[off + 2u64],
+        buf[off + 4u64],
+        buf[off + 6u64],
+        buf[off + 8u64],
+        buf[off + 10u64],
+        buf[off + 12u64],
+        buf[off + 14u64],
+    ]
+    butterfly8_32(mut evens, 0u64, dir)
+
+    let (n1_0, n1_1_r, n1_2_r, n1_3_r): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off + 1u64],
+        buf[off + 5u64],
+        buf[off + 9u64],
+        buf[off + 13u64],
+        dir,
+    )
+    let (n3_0, n3_1_r, n3_2_r, n3_3_r): (Complex32, Complex32, Complex32, Complex32) = bf4_quad32(
+        buf[off + 15u64],
+        buf[off + 3u64],
+        buf[off + 7u64],
+        buf[off + 11u64],
+        dir,
+    )
+
+    let n1_1: Complex32 = n1_1_r.mul(w1)
+    let n3_1: Complex32 = n3_1_r.mul(w1.conj())
+    let n1_2: Complex32 = n1_2_r.mul(w2)
+    let n3_2: Complex32 = n3_2_r.mul(w2.conj())
+    let n1_3: Complex32 = n1_3_r.mul(w3)
+    let n3_3: Complex32 = n3_3_r.mul(w3.conj())
+
+    let (p0, q0_r): (Complex32, Complex32) = bf2_pair32(n1_0, n3_0)
+    let (p1, q1_r): (Complex32, Complex32) = bf2_pair32(n1_1, n3_1)
+    let (p2, q2_r): (Complex32, Complex32) = bf2_pair32(n1_2, n3_2)
+    let (p3, q3_r): (Complex32, Complex32) = bf2_pair32(n1_3, n3_3)
+
+    let q0: Complex32 = rotate_90_32(q0_r, dir)
+    let q1: Complex32 = rotate_90_32(q1_r, dir)
+    let q2: Complex32 = rotate_90_32(q2_r, dir)
+    let q3: Complex32 = rotate_90_32(q3_r, dir)
+
+    buf[off] = evens[0u64].add(p0)
+    buf[off + 1u64] = evens[1u64].add(p1)
+    buf[off + 2u64] = evens[2u64].add(p2)
+    buf[off + 3u64] = evens[3u64].add(p3)
+    buf[off + 4u64] = evens[4u64].add(q0)
+    buf[off + 5u64] = evens[5u64].add(q1)
+    buf[off + 6u64] = evens[6u64].add(q2)
+    buf[off + 7u64] = evens[7u64].add(q3)
+    buf[off + 8u64] = evens[0u64].sub(p0)
+    buf[off + 9u64] = evens[1u64].sub(p1)
+    buf[off + 10u64] = evens[2u64].sub(p2)
+    buf[off + 11u64] = evens[3u64].sub(p3)
+    buf[off + 12u64] = evens[4u64].sub(q0)
+    buf[off + 13u64] = evens[5u64].sub(q1)
+    buf[off + 14u64] = evens[6u64].sub(q2)
+    buf[off + 15u64] = evens[7u64].sub(q3)
+}
+
+/// In-place 24-point butterfly (Good-Thomas 3x8, zero extra twiddles) at `buf[off..off+24]`.
+pub fn butterfly24_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let s3: f32 = dir_sign32(dir) * BF32_SQRT3_2
+    let s0: [Complex32; 8] = [
+        buf[off],
+        buf[off + 3u64],
+        buf[off + 6u64],
+        buf[off + 9u64],
+        buf[off + 12u64],
+        buf[off + 15u64],
+        buf[off + 18u64],
+        buf[off + 21u64],
+    ]
+    let s1: [Complex32; 8] = [
+        buf[off + 8u64],
+        buf[off + 11u64],
+        buf[off + 14u64],
+        buf[off + 17u64],
+        buf[off + 20u64],
+        buf[off + 23u64],
+        buf[off + 2u64],
+        buf[off + 5u64],
+    ]
+    let s2: [Complex32; 8] = [
+        buf[off + 16u64],
+        buf[off + 19u64],
+        buf[off + 22u64],
+        buf[off + 1u64],
+        buf[off + 4u64],
+        buf[off + 7u64],
+        buf[off + 10u64],
+        buf[off + 13u64],
+    ]
+
+    butterfly8_32(mut s0, 0u64, dir)
+    butterfly8_32(mut s1, 0u64, dir)
+    butterfly8_32(mut s2, 0u64, dir)
+
+    let (r00, r10, r20): (Complex32, Complex32, Complex32) = bf3_triple32(s0[0u64], s1[0u64], s2[0u64], s3)
+    let (r01, r11, r21): (Complex32, Complex32, Complex32) = bf3_triple32(s0[1u64], s1[1u64], s2[1u64], s3)
+    let (r02, r12, r22): (Complex32, Complex32, Complex32) = bf3_triple32(s0[2u64], s1[2u64], s2[2u64], s3)
+    let (r03, r13, r23): (Complex32, Complex32, Complex32) = bf3_triple32(s0[3u64], s1[3u64], s2[3u64], s3)
+    let (r04, r14, r24): (Complex32, Complex32, Complex32) = bf3_triple32(s0[4u64], s1[4u64], s2[4u64], s3)
+    let (r05, r15, r25): (Complex32, Complex32, Complex32) = bf3_triple32(s0[5u64], s1[5u64], s2[5u64], s3)
+    let (r06, r16, r26): (Complex32, Complex32, Complex32) = bf3_triple32(s0[6u64], s1[6u64], s2[6u64], s3)
+    let (r07, r17, r27): (Complex32, Complex32, Complex32) = bf3_triple32(s0[7u64], s1[7u64], s2[7u64], s3)
+
+    buf[off] = r00
+    buf[off + 16u64] = r10
+    buf[off + 8u64] = r20
+    buf[off + 9u64] = r01
+    buf[off + 1u64] = r11
+    buf[off + 17u64] = r21
+    buf[off + 18u64] = r02
+    buf[off + 10u64] = r12
+    buf[off + 2u64] = r22
+    buf[off + 3u64] = r03
+    buf[off + 19u64] = r13
+    buf[off + 11u64] = r23
+    buf[off + 12u64] = r04
+    buf[off + 4u64] = r14
+    buf[off + 20u64] = r24
+    buf[off + 21u64] = r05
+    buf[off + 13u64] = r15
+    buf[off + 5u64] = r25
+    buf[off + 6u64] = r06
+    buf[off + 22u64] = r16
+    buf[off + 14u64] = r26
+    buf[off + 15u64] = r07
+    buf[off + 7u64] = r17
+    buf[off + 23u64] = r27
+}
+
+/// In-place 32-point split-radix butterfly (16 + 8 + 8) at `buf[off..off+32]`.
+pub fn butterfly32_32(mut buf: [Complex32], off: u64, dir: FftDirection) {
+    let sign: f32 = dir_sign32(dir)
+    let w1: Complex32 = Complex32 { re: BF32_C32_1, im: sign * BF32_S32_1 }
+    let w2: Complex32 = Complex32 { re: BF32_C16_1, im: sign * BF32_S16_1 }
+    let w3: Complex32 = Complex32 { re: BF32_C32_3, im: sign * BF32_S32_3 }
+    let w4: Complex32 = Complex32 { re: BF32_INV_SQRT2, im: sign * BF32_INV_SQRT2 }
+    let w5: Complex32 = Complex32 { re: BF32_S32_3, im: sign * BF32_C32_3 }
+    let w6: Complex32 = Complex32 { re: BF32_S16_1, im: sign * BF32_C16_1 }
+    let w7: Complex32 = Complex32 { re: BF32_S32_1, im: sign * BF32_C32_1 }
+
+    let evens: [Complex32; 16] = [
+        buf[off],
+        buf[off + 2u64],
+        buf[off + 4u64],
+        buf[off + 6u64],
+        buf[off + 8u64],
+        buf[off + 10u64],
+        buf[off + 12u64],
+        buf[off + 14u64],
+        buf[off + 16u64],
+        buf[off + 18u64],
+        buf[off + 20u64],
+        buf[off + 22u64],
+        buf[off + 24u64],
+        buf[off + 26u64],
+        buf[off + 28u64],
+        buf[off + 30u64],
+    ]
+    let n1: [Complex32; 8] = [
+        buf[off + 1u64],
+        buf[off + 5u64],
+        buf[off + 9u64],
+        buf[off + 13u64],
+        buf[off + 17u64],
+        buf[off + 21u64],
+        buf[off + 25u64],
+        buf[off + 29u64],
+    ]
+    let n3: [Complex32; 8] = [
+        buf[off + 31u64],
+        buf[off + 3u64],
+        buf[off + 7u64],
+        buf[off + 11u64],
+        buf[off + 15u64],
+        buf[off + 19u64],
+        buf[off + 23u64],
+        buf[off + 27u64],
+    ]
+
+    butterfly16_32(mut evens, 0u64, dir)
+    butterfly8_32(mut n1, 0u64, dir)
+    butterfly8_32(mut n3, 0u64, dir)
+
+    n1[1u64] = n1[1u64].mul(w1)
+    n3[1u64] = n3[1u64].mul(w1.conj())
+    n1[2u64] = n1[2u64].mul(w2)
+    n3[2u64] = n3[2u64].mul(w2.conj())
+    n1[3u64] = n1[3u64].mul(w3)
+    n3[3u64] = n3[3u64].mul(w3.conj())
+    n1[4u64] = n1[4u64].mul(w4)
+    n3[4u64] = n3[4u64].mul(w4.conj())
+    n1[5u64] = n1[5u64].mul(w5)
+    n3[5u64] = n3[5u64].mul(w5.conj())
+    n1[6u64] = n1[6u64].mul(w6)
+    n3[6u64] = n3[6u64].mul(w6.conj())
+    n1[7u64] = n1[7u64].mul(w7)
+    n3[7u64] = n3[7u64].mul(w7.conj())
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let (p, q_r): (Complex32, Complex32) = bf2_pair32(n1[i], n3[i])
+        let q: Complex32 = rotate_90_32(q_r, dir)
+        buf[off + i] = evens[i].add(p)
+        buf[off + i + 8u64] = evens[i + 8u64].add(q)
+        buf[off + i + 16u64] = evens[i].sub(p)
+        buf[off + i + 24u64] = evens[i + 8u64].sub(q)
+        i += 1u64
+    }
+}
+
+/// Dispatches a built-in small butterfly (`len` in `{1,2,3,4,5,6,7,8,9,12,16,24,32}`) in-place on `buf[off..off+len]`.
+@inline
+priv fn run_small_butterfly32(mut buf: [Complex32], off: u64, len: u64, dir: FftDirection) {
+    if len == 16u64 {
+        butterfly16_32(mut buf, off, dir)
+    } else if len == 8u64 {
+        butterfly8_32(mut buf, off, dir)
+    } else if len == 32u64 {
+        butterfly32_32(mut buf, off, dir)
+    } else if len == 24u64 {
+        butterfly24_32(mut buf, off, dir)
+    } else if len == 12u64 {
+        butterfly12_32(mut buf, off, dir)
+    } else if len == 4u64 {
+        butterfly4_32(mut buf, off, dir)
+    } else if len == 2u64 {
+        butterfly2_32(mut buf, off)
+    } else if len == 3u64 {
+        butterfly3_32(mut buf, off, dir)
+    } else if len == 5u64 {
+        butterfly5_32(mut buf, off, dir)
+    } else if len == 6u64 {
+        butterfly6_32(mut buf, off, dir)
+    } else if len == 7u64 {
+        butterfly7_32(mut buf, off, dir)
+    } else if len == 9u64 {
+        butterfly9_32(mut buf, off, dir)
+    }
+}

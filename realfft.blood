@@ -1,0 +1,588 @@
+/// Real-to-Complex (`RealFft`) and Complex-to-Real (`RealFftInverse`) helpers
+/// built on `FftPlanner` / `FftPlanner32`.
+///
+/// Follows the same unnormalized convention as `rustfft`:
+/// - `RealFft` maps real `x[0..N]` to the `N/2 + 1` non-redundant complex bins `X[0..N/2+1]`.
+/// - `RealFftInverse` maps `X[0..N/2+1]` back to `N * x[0..N]`.
+/// - Even `N = 2M` uses the classic half-length complex FFT trick (2x faster than full complex FFT)
+///   with precomputed unpack twiddles and zero heap allocations in `process_with_scratch`.
+/// - Odd `N` uses an `N`-point complex FFT over the reusable scratch buffer.
+namespace rustfft
+
+// ---------------------------------------------------------------------------
+// 1. Double-Precision RealFft (`f64` <-> `Complex64`)
+// ---------------------------------------------------------------------------
+
+/// Precomputed real-to-complex forward FFT plan for length `N` real inputs
+/// producing `N / 2 + 1` Hermitian-symmetric complex frequency bins.
+pub struct RealFft {
+    priv len: u64,
+    priv is_even: bool,
+    priv inner: FftPlan,
+    priv tw_re: Vec<f64>,
+    priv tw_im: Vec<f64>,
+    priv scratch_len: u64,
+}
+
+/// Returns the real input length `N`.
+@inline(always)
+pub fn RealFft.len(plan: RealFft) -> u64 {
+    plan.len
+}
+
+/// Returns the complex output length `N / 2 + 1` (or `0` when `N == 0`).
+@inline(always)
+pub fn RealFft.complex_len(plan: RealFft) -> u64 {
+    if plan.len == 0u64 { 0u64 } else { (plan.len >> 1u64) + 1u64 }
+}
+
+/// Minimum scratch buffer length (in `Complex64` elements) required by `process_with_scratch`.
+@inline(always)
+pub fn RealFft.get_scratch_len(plan: RealFft) -> u64 {
+    plan.scratch_len
+}
+
+/// Creates a `RealFft` plan of length `len` using a fresh `FftPlanner`.
+pub fn RealFft.new(len: u64) -> RealFft {
+    let planner: FftPlanner = FftPlanner.new()
+    RealFft.new_with_planner(mut planner, len)
+}
+
+/// Creates a `RealFft` plan of length `len` reusing an existing `FftPlanner`.
+pub fn RealFft.new_with_planner(mut planner: FftPlanner, len: u64) -> RealFft {
+    if len == 0u64 {
+        let inner: FftPlan = planner.plan_fft_forward(0u64)
+        return RealFft { len: 0u64, is_even: true, inner, tw_re: [], tw_im: [], scratch_len: 0u64 }
+    }
+    if (len & 1u64) == 0u64 {
+        let half: u64 = len >> 1u64
+        let inner: FftPlan = planner.plan_fft_forward(half)
+        let tw_count: u64 = (half >> 1u64) + 1u64
+        let tw_re: Vec<f64> = Vec.with_capacity<f64>(tw_count)
+        let tw_im: Vec<f64> = Vec.with_capacity<f64>(tw_count)
+        let k: u64 = 0u64
+        while k < tw_count {
+            let t: Complex64 = compute_twiddle64(k, len, .Forward)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            k += 1u64
+        }
+        let scr: u64 = half + inner.get_inplace_scratch_len()
+        RealFft { len, is_even: true, inner, tw_re, tw_im, scratch_len: scr }
+    } else {
+        let inner: FftPlan = planner.plan_fft_forward(len)
+        let scr: u64 = len + inner.get_inplace_scratch_len()
+        RealFft { len, is_even: false, inner, tw_re: [], tw_im: [], scratch_len: scr }
+    }
+}
+
+/// Computes the forward real-to-complex FFT of `input` (length `N`) into `output`
+/// (length `N/2 + 1`), using `scratch` (`scratch.len() >= plan.get_scratch_len()`, ZERO heap allocs).
+pub fn RealFft.process_with_scratch(
+    plan: RealFft,
+    input: [f64],
+    mut output: [Complex64],
+    mut scratch: [Complex64],
+) fails { FftError } {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        if input.len() != 0u64 || output.len() != 0u64 {
+            fail .InvalidBufferLength
+        }
+        return
+    }
+    let out_len: u64 = (n >> 1u64) + 1u64
+    if input.len() != n || output.len() != out_len {
+        fail .InvalidBufferLength
+    }
+    if scratch.len() < plan.scratch_len {
+        fail .ScratchTooSmall
+    }
+    if plan.is_even {
+        let m: u64 = n >> 1u64
+        // Pack x[2i] + i*x[2i+1] into scratch[0..m]
+        let i: u64 = 0u64
+        while i < m {
+            scratch[i] = Complex64 { re: input[i * 2u64], im: input[i * 2u64 + 1u64] }
+            i += 1u64
+        }
+        exec_inplace_in_buf64(plan.inner, mut scratch, 0u64, 1u64, m)
+        // Unpack DC & Nyquist
+        let z0: Complex64 = scratch[0u64]
+        output[0u64] = Complex64 { re: z0.re + z0.im, im: 0.0f64 }
+        output[m] = Complex64 { re: z0.re - z0.im, im: 0.0f64 }
+        let k: u64 = 1u64
+        let half_m: u64 = (m + 1u64) >> 1u64
+        while k < half_m {
+            let a: Complex64 = scratch[k]
+            let b: Complex64 = scratch[m - k].conj()
+            let e_re: f64 = 0.5f64 * (a.re + b.re)
+            let e_im: f64 = 0.5f64 * (a.im + b.im)
+            let u_re: f64 = 0.5f64 * (a.re - b.re)
+            let u_im: f64 = 0.5f64 * (a.im - b.im)
+            // O = -i * u = (u_im, -u_re)
+            let o_re: f64 = u_im
+            let o_im: f64 = -u_re
+            let wr: f64 = plan.tw_re[k]
+            let wi: f64 = plan.tw_im[k]
+            let wo_re: f64 = o_re * wr - o_im * wi
+            let wo_im: f64 = o_re * wi + o_im * wr
+            output[k] = Complex64 { re: e_re + wo_re, im: e_im + wo_im }
+            output[m - k] = Complex64 { re: e_re - wo_re, im: -(e_im - wo_im) }
+            k += 1u64
+        }
+        if (m & 1u64) == 0u64 {
+            let zm: Complex64 = scratch[m >> 1u64]
+            output[m >> 1u64] = Complex64 { re: zm.re, im: -zm.im }
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            scratch[i] = Complex64 { re: input[i], im: 0.0f64 }
+            i += 1u64
+        }
+        exec_inplace_in_buf64(plan.inner, mut scratch, 0u64, 1u64, n)
+        let k: u64 = 0u64
+        while k < out_len {
+            output[k] = scratch[k]
+            k += 1u64
+        }
+    }
+}
+
+/// Convenience allocating real-to-complex FFT returning `Vec<Complex64>` of length `N/2 + 1`.
+pub fn RealFft.process(plan: RealFft, input: [f64]) -> Vec<Complex64> fails { FftError } {
+    let out: Vec<Complex64> = Vec.filled<Complex64>(plan.complex_len(), Complex64.zero())
+    let scr: Vec<Complex64> = Vec.filled<Complex64>(plan.scratch_len, Complex64.zero())
+    let ov: [Complex64] = out.slice_mut(0u64, out.len())
+    let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(input, mut ov, mut sv)?
+    out
+}
+
+/// Precomputed complex-to-real inverse FFT plan mapping `N/2 + 1` Hermitian bins
+/// back to `N * x[0..N]`.
+pub struct RealFftInverse {
+    priv len: u64,
+    priv is_even: bool,
+    priv inner: FftPlan,
+    priv tw_re: Vec<f64>,
+    priv tw_im: Vec<f64>,
+    priv scratch_len: u64,
+}
+
+/// Returns the real output length `N`.
+@inline(always)
+pub fn RealFftInverse.len(plan: RealFftInverse) -> u64 {
+    plan.len
+}
+
+/// Returns the expected complex input length `N / 2 + 1` (or `0` when `N == 0`).
+@inline(always)
+pub fn RealFftInverse.complex_len(plan: RealFftInverse) -> u64 {
+    if plan.len == 0u64 { 0u64 } else { (plan.len >> 1u64) + 1u64 }
+}
+
+/// Minimum scratch buffer length required by `process_with_scratch`.
+@inline(always)
+pub fn RealFftInverse.get_scratch_len(plan: RealFftInverse) -> u64 {
+    plan.scratch_len
+}
+
+/// Creates a `RealFftInverse` plan of length `len` using a fresh `FftPlanner`.
+pub fn RealFftInverse.new(len: u64) -> RealFftInverse {
+    let planner: FftPlanner = FftPlanner.new()
+    RealFftInverse.new_with_planner(mut planner, len)
+}
+
+/// Creates a `RealFftInverse` plan of length `len` reusing an existing `FftPlanner`.
+pub fn RealFftInverse.new_with_planner(mut planner: FftPlanner, len: u64) -> RealFftInverse {
+    if len == 0u64 {
+        let inner: FftPlan = planner.plan_fft_inverse(0u64)
+        return RealFftInverse { len: 0u64, is_even: true, inner, tw_re: [], tw_im: [], scratch_len: 0u64 }
+    }
+    if (len & 1u64) == 0u64 {
+        let half: u64 = len >> 1u64
+        let inner: FftPlan = planner.plan_fft_inverse(half)
+        let tw_count: u64 = (half >> 1u64) + 1u64
+        let tw_re: Vec<f64> = Vec.with_capacity<f64>(tw_count)
+        let tw_im: Vec<f64> = Vec.with_capacity<f64>(tw_count)
+        let k: u64 = 0u64
+        while k < tw_count {
+            let t: Complex64 = compute_twiddle64(k, len, .Inverse)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            k += 1u64
+        }
+        let scr: u64 = half + inner.get_inplace_scratch_len()
+        RealFftInverse { len, is_even: true, inner, tw_re, tw_im, scratch_len: scr }
+    } else {
+        let inner: FftPlan = planner.plan_fft_inverse(len)
+        let scr: u64 = len + inner.get_inplace_scratch_len()
+        RealFftInverse { len, is_even: false, inner, tw_re: [], tw_im: [], scratch_len: scr }
+    }
+}
+
+/// Computes the unnormalized inverse complex-to-real FFT (`IRFFT(RFFT(x)) == N * x`)
+/// with ZERO heap allocations.
+pub fn RealFftInverse.process_with_scratch(
+    plan: RealFftInverse,
+    input: [Complex64],
+    mut output: [f64],
+    mut scratch: [Complex64],
+) fails { FftError } {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        if input.len() != 0u64 || output.len() != 0u64 {
+            fail .InvalidBufferLength
+        }
+        return
+    }
+    let in_len: u64 = (n >> 1u64) + 1u64
+    if input.len() != in_len || output.len() != n {
+        fail .InvalidBufferLength
+    }
+    if scratch.len() < plan.scratch_len {
+        fail .ScratchTooSmall
+    }
+    if plan.is_even {
+        let m: u64 = n >> 1u64
+        // 2*Z[0] = (X[0].re + X[m].re) + i*(X[0].re - X[m].re)
+        scratch[0u64] = Complex64 {
+            re: input[0u64].re + input[m].re,
+            im: input[0u64].re - input[m].re,
+        }
+        let k: u64 = 1u64
+        let half_m: u64 = (m + 1u64) >> 1u64
+        while k < half_m {
+            let xk: Complex64 = input[k]
+            let xmk_c: Complex64 = input[m - k].conj()
+            // even2 = X[k] + conj(X[m-k])
+            let e_re: f64 = xk.re + xmk_c.re
+            let e_im: f64 = xk.im + xmk_c.im
+            // diff = X[k] - conj(X[m-k])
+            let d_re: f64 = xk.re - xmk_c.re
+            let d_im: f64 = xk.im - xmk_c.im
+            // o2 = W_inv^k * diff
+            let wr: f64 = plan.tw_re[k]
+            let wi: f64 = plan.tw_im[k]
+            let o_re: f64 = d_re * wr - d_im * wi
+            let o_im: f64 = d_re * wi + d_im * wr
+            // i * o2 = (-o_im, o_re)
+            // 2*Z[k] = even2 + i*o2; 2*Z[m-k] = conj(even2 - i*o2)
+            scratch[k] = Complex64 { re: e_re - o_im, im: e_im + o_re }
+            scratch[m - k] = Complex64 { re: e_re + o_im, im: -(e_im - o_re) }
+            k += 1u64
+        }
+        if (m & 1u64) == 0u64 {
+            let xm: Complex64 = input[m >> 1u64]
+            scratch[m >> 1u64] = Complex64 { re: 2.0f64 * xm.re, im: -2.0f64 * xm.im }
+        }
+        exec_inplace_in_buf64(plan.inner, mut scratch, 0u64, 1u64, m)
+        let i: u64 = 0u64
+        while i < m {
+            output[i * 2u64] = scratch[i].re
+            output[i * 2u64 + 1u64] = scratch[i].im
+            i += 1u64
+        }
+    } else {
+        // Reconstruct full Hermitian spectrum in scratch[0..n]
+        scratch[0u64] = Complex64 { re: input[0u64].re, im: 0.0f64 }
+        let k: u64 = 1u64
+        while k < in_len {
+            scratch[k] = input[k]
+            scratch[n - k] = input[k].conj()
+            k += 1u64
+        }
+        exec_inplace_in_buf64(plan.inner, mut scratch, 0u64, 1u64, n)
+        let i: u64 = 0u64
+        while i < n {
+            output[i] = scratch[i].re
+            i += 1u64
+        }
+    }
+}
+
+/// Convenience allocating inverse complex-to-real FFT returning `Vec<f64>` of length `N`.
+pub fn RealFftInverse.process(plan: RealFftInverse, input: [Complex64]) -> Vec<f64> fails { FftError } {
+    let out: Vec<f64> = Vec.filled<f64>(plan.len, 0.0f64)
+    let scr: Vec<Complex64> = Vec.filled<Complex64>(plan.scratch_len, Complex64.zero())
+    let ov: [f64] = out.slice_mut(0u64, out.len())
+    let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(input, mut ov, mut sv)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single-Precision RealFft32 (`f32` <-> `Complex32`)
+// ---------------------------------------------------------------------------
+
+/// Precomputed single-precision real-to-complex forward FFT plan.
+pub struct RealFft32 {
+    priv len: u64,
+    priv is_even: bool,
+    priv inner: FftPlan32,
+    priv tw_re: Vec<f32>,
+    priv tw_im: Vec<f32>,
+    priv scratch_len: u64,
+}
+
+@inline(always)
+pub fn RealFft32.len(plan: RealFft32) -> u64 {
+    plan.len
+}
+
+@inline(always)
+pub fn RealFft32.complex_len(plan: RealFft32) -> u64 {
+    if plan.len == 0u64 { 0u64 } else { (plan.len >> 1u64) + 1u64 }
+}
+
+@inline(always)
+pub fn RealFft32.get_scratch_len(plan: RealFft32) -> u64 {
+    plan.scratch_len
+}
+
+pub fn RealFft32.new(len: u64) -> RealFft32 {
+    let planner: FftPlanner32 = FftPlanner32.new()
+    RealFft32.new_with_planner(mut planner, len)
+}
+
+pub fn RealFft32.new_with_planner(mut planner: FftPlanner32, len: u64) -> RealFft32 {
+    if len == 0u64 {
+        let inner: FftPlan32 = planner.plan_fft_forward(0u64)
+        return RealFft32 { len: 0u64, is_even: true, inner, tw_re: [], tw_im: [], scratch_len: 0u64 }
+    }
+    if (len & 1u64) == 0u64 {
+        let half: u64 = len >> 1u64
+        let inner: FftPlan32 = planner.plan_fft_forward(half)
+        let tw_count: u64 = (half >> 1u64) + 1u64
+        let tw_re: Vec<f32> = Vec.with_capacity<f32>(tw_count)
+        let tw_im: Vec<f32> = Vec.with_capacity<f32>(tw_count)
+        let k: u64 = 0u64
+        while k < tw_count {
+            let t: Complex32 = compute_twiddle32(k, len, .Forward)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            k += 1u64
+        }
+        let scr: u64 = half + inner.get_inplace_scratch_len()
+        RealFft32 { len, is_even: true, inner, tw_re, tw_im, scratch_len: scr }
+    } else {
+        let inner: FftPlan32 = planner.plan_fft_forward(len)
+        let scr: u64 = len + inner.get_inplace_scratch_len()
+        RealFft32 { len, is_even: false, inner, tw_re: [], tw_im: [], scratch_len: scr }
+    }
+}
+
+pub fn RealFft32.process_with_scratch(
+    plan: RealFft32,
+    input: [f32],
+    mut output: [Complex32],
+    mut scratch: [Complex32],
+) fails { FftError } {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        if input.len() != 0u64 || output.len() != 0u64 {
+            fail .InvalidBufferLength
+        }
+        return
+    }
+    let out_len: u64 = (n >> 1u64) + 1u64
+    if input.len() != n || output.len() != out_len {
+        fail .InvalidBufferLength
+    }
+    if scratch.len() < plan.scratch_len {
+        fail .ScratchTooSmall
+    }
+    if plan.is_even {
+        let m: u64 = n >> 1u64
+        let i: u64 = 0u64
+        while i < m {
+            scratch[i] = Complex32 { re: input[i * 2u64], im: input[i * 2u64 + 1u64] }
+            i += 1u64
+        }
+        exec_inplace_in_buf32(plan.inner, mut scratch, 0u64, 1u64, m)
+        let z0: Complex32 = scratch[0u64]
+        output[0u64] = Complex32 { re: z0.re + z0.im, im: 0.0f32 }
+        output[m] = Complex32 { re: z0.re - z0.im, im: 0.0f32 }
+        let k: u64 = 1u64
+        let half_m: u64 = (m + 1u64) >> 1u64
+        while k < half_m {
+            let a: Complex32 = scratch[k]
+            let b: Complex32 = scratch[m - k].conj()
+            let e_re: f32 = 0.5f32 * (a.re + b.re)
+            let e_im: f32 = 0.5f32 * (a.im + b.im)
+            let o_re: f32 = 0.5f32 * (a.im - b.im)
+            let o_im: f32 = -0.5f32 * (a.re - b.re)
+            let wr: f32 = plan.tw_re[k]
+            let wi: f32 = plan.tw_im[k]
+            let wo_re: f32 = o_re * wr - o_im * wi
+            let wo_im: f32 = o_re * wi + o_im * wr
+            output[k] = Complex32 { re: e_re + wo_re, im: e_im + wo_im }
+            output[m - k] = Complex32 { re: e_re - wo_re, im: -(e_im - wo_im) }
+            k += 1u64
+        }
+        if (m & 1u64) == 0u64 {
+            let zm: Complex32 = scratch[m >> 1u64]
+            output[m >> 1u64] = Complex32 { re: zm.re, im: -zm.im }
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            scratch[i] = Complex32 { re: input[i], im: 0.0f32 }
+            i += 1u64
+        }
+        exec_inplace_in_buf32(plan.inner, mut scratch, 0u64, 1u64, n)
+        let k: u64 = 0u64
+        while k < out_len {
+            output[k] = scratch[k]
+            k += 1u64
+        }
+    }
+}
+
+pub fn RealFft32.process(plan: RealFft32, input: [f32]) -> Vec<Complex32> fails { FftError } {
+    let out: Vec<Complex32> = Vec.filled<Complex32>(plan.complex_len(), Complex32.zero())
+    let scr: Vec<Complex32> = Vec.filled<Complex32>(plan.scratch_len, Complex32.zero())
+    let ov: [Complex32] = out.slice_mut(0u64, out.len())
+    let sv: [Complex32] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(input, mut ov, mut sv)?
+    out
+}
+
+/// Precomputed single-precision complex-to-real inverse FFT plan.
+pub struct RealFftInverse32 {
+    priv len: u64,
+    priv is_even: bool,
+    priv inner: FftPlan32,
+    priv tw_re: Vec<f32>,
+    priv tw_im: Vec<f32>,
+    priv scratch_len: u64,
+}
+
+@inline(always)
+pub fn RealFftInverse32.len(plan: RealFftInverse32) -> u64 {
+    plan.len
+}
+
+@inline(always)
+pub fn RealFftInverse32.complex_len(plan: RealFftInverse32) -> u64 {
+    if plan.len == 0u64 { 0u64 } else { (plan.len >> 1u64) + 1u64 }
+}
+
+@inline(always)
+pub fn RealFftInverse32.get_scratch_len(plan: RealFftInverse32) -> u64 {
+    plan.scratch_len
+}
+
+pub fn RealFftInverse32.new(len: u64) -> RealFftInverse32 {
+    let planner: FftPlanner32 = FftPlanner32.new()
+    RealFftInverse32.new_with_planner(mut planner, len)
+}
+
+pub fn RealFftInverse32.new_with_planner(mut planner: FftPlanner32, len: u64) -> RealFftInverse32 {
+    if len == 0u64 {
+        let inner: FftPlan32 = planner.plan_fft_inverse(0u64)
+        return RealFftInverse32 { len: 0u64, is_even: true, inner, tw_re: [], tw_im: [], scratch_len: 0u64 }
+    }
+    if (len & 1u64) == 0u64 {
+        let half: u64 = len >> 1u64
+        let inner: FftPlan32 = planner.plan_fft_inverse(half)
+        let tw_count: u64 = (half >> 1u64) + 1u64
+        let tw_re: Vec<f32> = Vec.with_capacity<f32>(tw_count)
+        let tw_im: Vec<f32> = Vec.with_capacity<f32>(tw_count)
+        let k: u64 = 0u64
+        while k < tw_count {
+            let t: Complex32 = compute_twiddle32(k, len, .Inverse)
+            tw_re.push(t.re)
+            tw_im.push(t.im)
+            k += 1u64
+        }
+        let scr: u64 = half + inner.get_inplace_scratch_len()
+        RealFftInverse32 { len, is_even: true, inner, tw_re, tw_im, scratch_len: scr }
+    } else {
+        let inner: FftPlan32 = planner.plan_fft_inverse(len)
+        let scr: u64 = len + inner.get_inplace_scratch_len()
+        RealFftInverse32 { len, is_even: false, inner, tw_re: [], tw_im: [], scratch_len: scr }
+    }
+}
+
+pub fn RealFftInverse32.process_with_scratch(
+    plan: RealFftInverse32,
+    input: [Complex32],
+    mut output: [f32],
+    mut scratch: [Complex32],
+) fails { FftError } {
+    let n: u64 = plan.len
+    if n == 0u64 {
+        if input.len() != 0u64 || output.len() != 0u64 {
+            fail .InvalidBufferLength
+        }
+        return
+    }
+    let in_len: u64 = (n >> 1u64) + 1u64
+    if input.len() != in_len || output.len() != n {
+        fail .InvalidBufferLength
+    }
+    if scratch.len() < plan.scratch_len {
+        fail .ScratchTooSmall
+    }
+    if plan.is_even {
+        let m: u64 = n >> 1u64
+        scratch[0u64] = Complex32 {
+            re: input[0u64].re + input[m].re,
+            im: input[0u64].re - input[m].re,
+        }
+        let k: u64 = 1u64
+        let half_m: u64 = (m + 1u64) >> 1u64
+        while k < half_m {
+            let xk: Complex32 = input[k]
+            let xmk_c: Complex32 = input[m - k].conj()
+            let e_re: f32 = xk.re + xmk_c.re
+            let e_im: f32 = xk.im + xmk_c.im
+            let d_re: f32 = xk.re - xmk_c.re
+            let d_im: f32 = xk.im - xmk_c.im
+            let wr: f32 = plan.tw_re[k]
+            let wi: f32 = plan.tw_im[k]
+            let o_re: f32 = d_re * wr - d_im * wi
+            let o_im: f32 = d_re * wi + d_im * wr
+            scratch[k] = Complex32 { re: e_re - o_im, im: e_im + o_re }
+            scratch[m - k] = Complex32 { re: e_re + o_im, im: -(e_im - o_re) }
+            k += 1u64
+        }
+        if (m & 1u64) == 0u64 {
+            let xm: Complex32 = input[m >> 1u64]
+            scratch[m >> 1u64] = Complex32 { re: 2.0f32 * xm.re, im: -2.0f32 * xm.im }
+        }
+        exec_inplace_in_buf32(plan.inner, mut scratch, 0u64, 1u64, m)
+        let i: u64 = 0u64
+        while i < m {
+            output[i * 2u64] = scratch[i].re
+            output[i * 2u64 + 1u64] = scratch[i].im
+            i += 1u64
+        }
+    } else {
+        scratch[0u64] = Complex32 { re: input[0u64].re, im: 0.0f32 }
+        let k: u64 = 1u64
+        while k < in_len {
+            scratch[k] = input[k]
+            scratch[n - k] = input[k].conj()
+            k += 1u64
+        }
+        exec_inplace_in_buf32(plan.inner, mut scratch, 0u64, 1u64, n)
+        let i: u64 = 0u64
+        while i < n {
+            output[i] = scratch[i].re
+            i += 1u64
+        }
+    }
+}
+
+pub fn RealFftInverse32.process(plan: RealFftInverse32, input: [Complex32]) -> Vec<f32> fails { FftError } {
+    let out: Vec<f32> = Vec.filled<f32>(plan.len, 0.0f32)
+    let scr: Vec<Complex32> = Vec.filled<Complex32>(plan.scratch_len, Complex32.zero())
+    let ov: [f32] = out.slice_mut(0u64, out.len())
+    let sv: [Complex32] = scr.slice_mut(0u64, scr.len())
+    plan.process_with_scratch(input, mut ov, mut sv)?
+    out
+}

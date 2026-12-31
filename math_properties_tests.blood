@@ -1,0 +1,391 @@
+/// Mathematical identity tests for `rustfft`: Parseval's theorem, linearity,
+/// Forward->Inverse round-trip (`IFFT(FFT(x)) == N * x`), impulse & pure
+/// sinusoid spike tests, `N=0` / `N=1` edge cases, error handling, `Complex64` /
+/// `Complex32` arithmetic, planner caching, and `RealFft` / `RealFftInverse`.
+namespace rustfft
+
+test "math_complex64_and_complex32_arithmetic" {
+    let a: Complex64 = Complex64.new(3.0f64, 4.0f64)
+    let b: Complex64 = Complex64.new(1.0f64, -2.0f64)
+    assert a.add(b) == Complex64.new(4.0f64, 2.0f64)
+    assert a.sub(b) == Complex64.new(2.0f64, 6.0f64)
+    // (3 + 4i)(1 - 2i) = 3 - 6i + 4i + 8 = 11 - 2i
+    assert a.mul(b) == Complex64.new(11.0f64, -2.0f64)
+    assert a.conj() == Complex64.new(3.0f64, -4.0f64)
+    assert a.neg() == Complex64.new(-3.0f64, -4.0f64)
+    assert a.scale(2.5f64) == Complex64.new(7.5f64, 10.0f64)
+    assert (a.norm_sqr() - 25.0f64).abs() < 1.0e-12f64
+    assert (a.norm() - 5.0f64).abs() < 1.0e-12f64
+
+    let p: Complex64 = Complex64.from_polar(2.0f64, std.f64.HALF_PI)
+    assert p.re.abs() < 1.0e-12f64
+    assert (p.im - 2.0f64).abs() < 1.0e-12f64
+    assert Complex64.zero().add(Complex64.one()).add(Complex64.i()) == Complex64.new(1.0f64, 1.0f64)
+
+    let a32: Complex32 = a.to_complex32()
+    let b32: Complex32 = b.to_complex32()
+    assert a32.add(b32) == Complex32.new(4.0f32, 2.0f32)
+    assert a32.sub(b32) == Complex32.new(2.0f32, 6.0f32)
+    assert a32.mul(b32) == Complex32.new(11.0f32, -2.0f32)
+    assert a32.conj() == Complex32.new(3.0f32, -4.0f32)
+    assert (a32.norm() - 5.0f32).abs() < 1.0e-5f32
+    let p32: Complex32 = Complex32.from_polar(2.0f32, std.f32.HALF_PI)
+    assert p32.re.abs() < 1.0e-5f32
+    assert (p32.im - 2.0f32).abs() < 1.0e-5f32
+
+    assert FftDirection.Forward.opposite_direction() == .Inverse
+    assert FftDirection.Inverse.opposite() == .Forward
+}
+
+test "math_parseval_theorem_all_algorithm_classes" {
+    let sizes: [u64; 10] = [7u64, 16u64, 64u64, 97u64, 127u64, 256u64, 360u64, 509u64, 1000u64, 1024u64]
+    let planner: FftPlanner = FftPlanner.new()
+    let idx: u64 = 0u64
+    while idx < 10u64 {
+        let n: u64 = sizes[idx]
+        let sig: Vec<Complex64> = gen_signal64(n, 0xa100u64 + n)
+        let e_time: f64 = 0.0f64
+        let i: u64 = 0u64
+        while i < n {
+            e_time += sig[i].norm_sqr()
+            i += 1u64
+        }
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        let buf: Vec<Complex64> = sig.clone()
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        fwd.process(mut bv)
+        let e_freq: f64 = 0.0f64
+        let k: u64 = 0u64
+        while k < n {
+            e_freq += buf[k].norm_sqr()
+            k += 1u64
+        }
+        let want: f64 = n.to_f64() * e_time
+        assert (e_freq - want).abs() / want < 1.0e-11f64
+        idx += 1u64
+    }
+}
+
+test "math_linearity_fft_ax_plus_by" {
+    let sizes: [u64; 6] = [12u64, 64u64, 97u64, 180u64, 257u64, 360u64]
+    let planner: FftPlanner = FftPlanner.new()
+    let alpha: Complex64 = Complex64.new(1.75f64, -0.625f64)
+    let beta: Complex64 = Complex64.new(-0.875f64, 2.25f64)
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let n: u64 = sizes[si]
+        let x: Vec<Complex64> = gen_signal64(n, 0xb100u64 + n)
+        let y: Vec<Complex64> = gen_signal64(n, 0xb200u64 + n)
+        let comb: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let i: u64 = 0u64
+        while i < n {
+            comb.push(x[i].mul(alpha).add(y[i].mul(beta)))
+            i += 1u64
+        }
+        let plan: FftPlan = planner.plan_fft_forward(n)
+        let fx: Vec<Complex64> = x.clone()
+        let fy: Vec<Complex64> = y.clone()
+        let fc: Vec<Complex64> = comb.clone()
+        let fxv: [Complex64] = fx.slice_mut(0u64, n)
+        let fyv: [Complex64] = fy.slice_mut(0u64, n)
+        let fcv: [Complex64] = fc.slice_mut(0u64, n)
+        plan.process(mut fxv)
+        plan.process(mut fyv)
+        plan.process(mut fcv)
+
+        let expected: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let k: u64 = 0u64
+        while k < n {
+            expected.push(fx[k].mul(alpha).add(fy[k].mul(beta)))
+            k += 1u64
+        }
+        assert rel_l2_err64(fc, expected) < 1.0e-11f64
+        si += 1u64
+    }
+}
+
+test "math_roundtrip_ifft_of_fft_equals_n_times_x" {
+    let sizes: [u64; 11] = [1u64, 5u64, 16u64, 31u64, 64u64, 97u64, 256u64, 360u64, 509u64, 1000u64, 1024u64]
+    let p64: FftPlanner = FftPlanner.new()
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let si: u64 = 0u64
+    while si < 11u64 {
+        let n: u64 = sizes[si]
+        let nf: f64 = n.to_f64()
+
+        let orig: Vec<Complex64> = gen_signal64(n, 0xc100u64 + n)
+        let buf: Vec<Complex64> = orig.clone()
+        let fwd: FftPlan = p64.plan_fft_forward(n)
+        let inv: FftPlan = p64.plan_fft_inverse(n)
+        let scr_len: u64 = std.num.max(fwd.get_inplace_scratch_len(), inv.get_inplace_scratch_len())
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(scr_len, Complex64.zero())
+        let bv: [Complex64] = buf.slice_mut(0u64, n)
+        let sv: [Complex64] = scr.slice_mut(0u64, scr_len)
+        fwd.process_with_scratch(mut bv, mut sv)
+        inv.process_with_scratch(mut bv, mut sv)
+
+        let want: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let i: u64 = 0u64
+        while i < n {
+            want.push(orig[i].scale(nf))
+            i += 1u64
+        }
+        assert rel_l2_err64(buf, want) < 1.0e-11f64
+
+        // Single-precision roundtrip
+        let orig32: Vec<Complex32> = gen_signal32(n, 0xc200u64 + n)
+        let buf32: Vec<Complex32> = orig32.clone()
+        let fwd32: FftPlan32 = p32.plan_fft_forward(n)
+        let inv32: FftPlan32 = p32.plan_fft_inverse(n)
+        let bv32: [Complex32] = buf32.slice_mut(0u64, n)
+        fwd32.process(mut bv32)
+        inv32.process(mut bv32)
+        let want32_as64: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let j: u64 = 0u64
+        while j < n {
+            want32_as64.push(orig32[j].to_complex64().scale(nf))
+            j += 1u64
+        }
+        assert rel_l2_err32_vs_64(buf32, want32_as64) < 1.0e-4f64
+        si += 1u64
+    }
+}
+
+test "math_impulse_dc_nyquist_and_pure_sinusoid_spikes" {
+    let planner: FftPlanner = FftPlanner.new()
+    let sizes: [u64; 5] = [16u64, 64u64, 97u64, 120u64, 256u64]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let n: u64 = sizes[si]
+        let fwd: FftPlan = planner.plan_fft_forward(n)
+        let scr: Vec<Complex64> = Vec.filled<Complex64>(fwd.get_inplace_scratch_len(), Complex64.zero())
+        let sv: [Complex64] = scr.slice_mut(0u64, scr.len())
+
+        // 1. Unit impulse delta[0] = 1 -> flat spectrum X[k] = 1 + 0i
+        let imp: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.zero())
+        imp[0u64] = Complex64.one()
+        let iv: [Complex64] = imp.slice_mut(0u64, n)
+        fwd.process_with_scratch(mut iv, mut sv)
+        let k: u64 = 0u64
+        while k < n {
+            assert (imp[k].re - 1.0f64).abs() < 1.0e-11f64
+            assert imp[k].im.abs() < 1.0e-11f64
+            k += 1u64
+        }
+
+        // 2. Constant DC signal x[n] = 3.5 -> X[0] = 3.5*N, X[k>0] = 0
+        let dc: Vec<Complex64> = Vec.filled<Complex64>(n, Complex64.new(3.5f64, 0.0f64))
+        let dv: [Complex64] = dc.slice_mut(0u64, n)
+        fwd.process_with_scratch(mut dv, mut sv)
+        assert (dc[0u64].re - 3.5f64 * n.to_f64()).abs() < 1.0e-10f64
+        assert dc[0u64].im.abs() < 1.0e-10f64
+        let k2: u64 = 1u64
+        while k2 < n {
+            assert dc[k2].norm() < 1.0e-10f64
+            k2 += 1u64
+        }
+
+        // 3. Pure complex sinusoid exp(+2*pi*i * f0 * j / N) -> spike of height N at bin f0
+        let f0: u64 = 7u64
+        let tone: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let j: u64 = 0u64
+        while j < n {
+            let angle: f64 = (std.f64.TAU * (f0 * j).to_f64()) / n.to_f64()
+            tone.push(Complex64.from_polar(1.0f64, angle))
+            j += 1u64
+        }
+        let tv: [Complex64] = tone.slice_mut(0u64, n)
+        fwd.process_with_scratch(mut tv, mut sv)
+        let k3: u64 = 0u64
+        while k3 < n {
+            if k3 == f0 {
+                assert (tone[k3].re - n.to_f64()).abs() < 1.0e-10f64
+                assert tone[k3].im.abs() < 1.0e-10f64
+            } else {
+                assert tone[k3].norm() < 1.0e-10f64
+            }
+            k3 += 1u64
+        }
+        si += 1u64
+    }
+}
+
+test "math_edge_cases_len_zero_one_errors_and_planner_cache" {
+    let planner: FftPlanner = FftPlanner.new()
+    assert planner.cached_len() == 0u64
+
+    // N = 0
+    let p0: FftPlan = planner.plan_fft_forward(0u64)
+    assert p0.len() == 0u64
+    assert p0.is_empty()
+    assert p0.get_inplace_scratch_len() == 0u64
+    let empty: [Complex64; 0] = []
+    let empty_s: [Complex64; 0] = []
+    p0.process_with_scratch(mut empty, mut empty_s)
+    p0.process(mut empty)
+
+    // N = 1
+    let p1: FftPlan = planner.plan_fft_forward(1u64)
+    let one: [Complex64; 1] = [Complex64.new(42.0f64, -7.0f64)]
+    p1.process_with_scratch(mut one, mut empty_s)
+    assert one[0u64] == Complex64.new(42.0f64, -7.0f64)
+
+    // Cache hit verification
+    let p64a: FftPlan = planner.plan_fft_forward(64u64)
+    let cached_after_64: u64 = planner.cached_len()
+    let p64b: FftPlan = planner.plan_fft_forward(64u64)
+    assert planner.cached_len() == cached_after_64
+    assert p64a.len() == p64b.len()
+    assert p64a.algorithm() == p64b.algorithm()
+
+    // Checked error returns
+    assert (try FftPlan.new_radix4(12u64, .Forward)) is .Err(.InvalidLength)
+    assert (try FftPlan.new_rader(15u64, .Forward)) is .Err(.InvalidLength)
+    let bad_buf: [Complex64; 5] = [Complex64.zero(); 5]
+    let tiny_scr: [Complex64; 2] = [Complex64.zero(); 2]
+    assert (try p64a.try_process_with_scratch(mut bad_buf, mut tiny_scr)) == .Err(.InvalidBufferLength)
+    let ok_buf: Vec<Complex64> = Vec.filled<Complex64>(64u64, Complex64.zero())
+    let bv: [Complex64] = ok_buf.slice_mut(0u64, 64u64)
+    assert (try p64a.try_process_with_scratch(mut bv, mut tiny_scr)) == .Err(.ScratchTooSmall)
+}
+
+test "math_realfft_even_and_odd_matches_complex_and_roundtrips" {
+    let sizes: [u64; 12] = [1u64, 2u64, 3u64, 4u64, 6u64, 7u64, 15u64, 16u64, 31u64, 64u64, 97u64, 360u64]
+    let planner: FftPlanner = FftPlanner.new()
+    let planner32: FftPlanner32 = FftPlanner32.new()
+    let si: u64 = 0u64
+    while si < 12u64 {
+        let n: u64 = sizes[si]
+        let complex_in: Vec<Complex64> = gen_signal64(n, 0xd100u64 + n)
+        let real_in: Vec<f64> = Vec.with_capacity<f64>(n)
+        let pure_real_c: Vec<Complex64> = Vec.with_capacity<Complex64>(n)
+        let i: u64 = 0u64
+        while i < n {
+            real_in.push(complex_in[i].re)
+            pure_real_c.push(Complex64.new(complex_in[i].re, 0.0f64))
+            i += 1u64
+        }
+
+        // Reference full complex FFT of real input
+        let cfft: FftPlan = planner.plan_fft_forward(n)
+        let ref_spec: Vec<Complex64> = pure_real_c.clone()
+        let rv: [Complex64] = ref_spec.slice_mut(0u64, n)
+        cfft.process(mut rv)
+
+        // RealFft forward
+        let rfft: RealFft = RealFft.new_with_planner(mut planner, n)
+        let irfft: RealFftInverse = RealFftInverse.new_with_planner(mut planner, n)
+        let clen: u64 = rfft.complex_len()
+        assert clen == (n >> 1u64) + 1u64
+        let spec: Vec<Complex64> = rfft.process(real_in)?
+        assert rel_l2_err64(spec, ref_spec[0u64..clen]) < 1.0e-11f64
+
+        // RealFftInverse round-trip == N * real_in
+        let back: Vec<f64> = irfft.process(spec)?
+        assert back.len() == n
+        let err_sq: f64 = 0.0f64
+        let ref_sq: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j < n {
+            let want_v: f64 = real_in[j] * n.to_f64()
+            let d: f64 = back[j] - want_v
+            err_sq += d * d
+            ref_sq += want_v * want_v
+            j += 1u64
+        }
+        let denom: f64 = if ref_sq > 1.0f64 { ref_sq.sqrt() } else { 1.0f64 }
+        assert (err_sq.sqrt() / denom) < 1.0e-11f64
+
+        // Single-precision RealFft32 + RealFftInverse32
+        let real32: Vec<f32> = Vec.with_capacity<f32>(n)
+        let r32i: u64 = 0u64
+        while r32i < n {
+            real32.push(real_in[r32i].to_f32())
+            r32i += 1u64
+        }
+        let rfft32: RealFft32 = RealFft32.new_with_planner(mut planner32, n)
+        let irfft32: RealFftInverse32 = RealFftInverse32.new_with_planner(mut planner32, n)
+        let spec32: Vec<Complex32> = rfft32.process(real32)?
+        assert rel_l2_err32_vs_64(spec32, ref_spec[0u64..clen]) < 1.0e-4f64
+        let back32: Vec<f32> = irfft32.process(spec32)?
+        let e32: f64 = 0.0f64
+        let k32: u64 = 0u64
+        while k32 < n {
+            let d32: f64 = back32[k32].to_f64() - real_in[k32] * n.to_f64()
+            e32 += d32 * d32
+            k32 += 1u64
+        }
+        assert (e32.sqrt() / denom) < 1.0e-4f64
+        si += 1u64
+    }
+}
+
+test "math_f32_and_realfft_full_api_coverage" {
+    // Complex32 unit constants & neg
+    assert Complex32.one().add(Complex32.i()).neg() == Complex32.new(-1.0f32, -1.0f32)
+
+    // FftPlanner32 & FftPlan32 full API: oop, immut, batch, try_process, constructors, cache
+    let p32: FftPlanner32 = FftPlanner32.new()
+    let p0: FftPlan32 = p32.plan_fft_forward(0u64)
+    assert p0.is_empty()
+    let r64: FftPlan32 = FftPlan32.new_radix4(64u64, .Forward)?
+    assert r64.algorithm() == .Radix4
+    let b31: FftPlan32 = FftPlan32.new_bluestein(31u64, .Forward)?
+    assert b31.algorithm() == .Bluestein
+    let cached: u64 = p32.cached_len()
+    let plan64: FftPlan32 = p32.plan_fft_forward(64u64)
+    assert p32.cached_len() > cached
+    assert plan64.algorithm() == .Radix4
+
+    let sig64: Vec<Complex64> = gen_signal64(64u64, 0xf100u64)
+    let want: Vec<Complex64> = naive_dft64(sig64, .Forward)
+    let sig32: Vec<Complex32> = gen_signal32(64u64, 0xf100u64)
+
+    // Out-of-place & immutable on FftPlan32
+    let in_mut: Vec<Complex32> = sig32.clone()
+    let out_oop: Vec<Complex32> = Vec.filled<Complex32>(64u64, Complex32.zero())
+    let scr_oop: Vec<Complex32> = Vec.filled<Complex32>(plan64.get_outofplace_scratch_len(), Complex32.zero())
+    let iv: [Complex32] = in_mut.slice_mut(0u64, 64u64)
+    let ov: [Complex32] = out_oop.slice_mut(0u64, 64u64)
+    let sv: [Complex32] = scr_oop.slice_mut(0u64, scr_oop.len())
+    plan64.process_outofplace_with_scratch(mut iv, mut ov, mut sv)
+    assert rel_l2_err32_vs_64(out_oop, want) < 1.0e-4f64
+
+    let out_imm: Vec<Complex32> = Vec.filled<Complex32>(64u64, Complex32.zero())
+    let scr_imm: Vec<Complex32> = Vec.filled<Complex32>(plan64.get_immutable_scratch_len(), Complex32.zero())
+    let iov: [Complex32] = out_imm.slice_mut(0u64, 64u64)
+    let isv: [Complex32] = scr_imm.slice_mut(0u64, scr_imm.len())
+    plan64.process_immutable_with_scratch(sig32, mut iov, mut isv)
+    assert rel_l2_err32_vs_64(out_imm, want) < 1.0e-4f64
+
+    // Batch + try_process_with_scratch on FftPlan32
+    let b2: Vec<Complex32> = gen_signal32(128u64, 0xf200u64)
+    let s2: Vec<Complex32> = Vec.filled<Complex32>(plan64.get_inplace_scratch_len(), Complex32.zero())
+    let b2v: [Complex32] = b2.slice_mut(0u64, 128u64)
+    let s2v: [Complex32] = s2.slice_mut(0u64, s2.len())
+    plan64.process_batch_with_scratch(mut b2v, mut s2v)
+    plan64.try_process_with_scratch(mut b2v, mut s2v)?
+
+    // Bluestein f32 accuracy check
+    let sig31_64: Vec<Complex64> = gen_signal64(31u64, 0xf300u64)
+    let want31: Vec<Complex64> = naive_dft64(sig31_64, .Forward)
+    let b31_buf: Vec<Complex32> = gen_signal32(31u64, 0xf300u64)
+    let b31v: [Complex32] = b31_buf.slice_mut(0u64, 31u64)
+    b31.process(mut b31v)
+    assert rel_l2_err32_vs_64(b31_buf, want31) < 1.0e-4f64
+
+    // Standalone RealFft / RealFftInverse / RealFft32 / RealFftInverse32 constructors & accessors
+    let rf64: RealFft = RealFft.new(16u64)
+    let irf64: RealFftInverse = RealFftInverse.new(16u64)
+    assert rf64.len() == 16u64
+    assert irf64.len() == 16u64
+    assert irf64.complex_len() == 9u64
+
+    let rf32: RealFft32 = RealFft32.new(16u64)
+    let irf32: RealFftInverse32 = RealFftInverse32.new(16u64)
+    assert rf32.len() == 16u64
+    assert irf32.len() == 16u64
+    assert irf32.complex_len() == 9u64
+    assert rf32.get_scratch_len() >= 8u64
+    assert irf32.get_scratch_len() >= 8u64
+}
