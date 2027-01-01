@@ -1,0 +1,27 @@
+# rustfft (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep arbitrary-length Complex & Real FFT/IFFT: f64x4/f32x4 SIMD Radix-4, Good-Thomas, 6-step Mixed-Radix, Rader prime, Bluestein chirp-z, RealFft, @budget(max_heap_allocs: 0) & rustfft 6.4.1 parity
+
+- Version: v0.1.0
+- Package name: rustfft
+- Install: `blood pkg add github:Blood-Libs/rustfft@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Math, DSP & Stats
+- Repository: https://github.com/Blood-Libs/rustfft
+- Docs: https://blood-libs.github.io/rustfft/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 4.383 ms vs Rust 1.971 ms (0.45x Rust/Blood)
+- WASM32: Blood 8.224 ms vs Rust 4.532 ms
+- Native ELF: Blood 270.8 KiB vs Rust 1144.3 KiB (-76%)
+- Peak RSS: Blood 2940 KiB vs Rust 3900 KiB (-25%)
+
+## Modules (6 source files, 8580 LOC, 42 pub fn)
+- `butterflies32.blood` (647 LOC, 12 pub fn, 0 pub types)
+- `butterflies64.blood` (648 LOC, 12 pub fn, 0 pub types)
+- `fft32.blood` (2332 LOC, 0 pub fn, 2 pub types)
+- `fft64.blood` (2456 LOC, 0 pub fn, 2 pub types)
+- `realfft.blood` (588 LOC, 0 pub fn, 4 pub types)
+- `types.blood` (675 LOC, 18 pub fn, 5 pub types)
